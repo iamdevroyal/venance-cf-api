@@ -1,6 +1,7 @@
 import { createDb } from '../db/client';
 import type { WorkerEnv } from '../env';
 import {
+  accrueDailyEarnYieldJob,
   createJobRuntimeContext,
   expireStaleOrdersJob,
   expireSwapQuotesJob,
@@ -87,6 +88,7 @@ export async function handleCronTick(
         results.collateral_health = await monitorCollateralHealthJob(ctx);
         results.market_refresh = await refreshMarketDataJob(ctx);
       } else if (normalizedCron === '0 1 * * *') {
+        results.earn_daily_yield = await accrueDailyEarnYieldJob(ctx);
         results.daily_reconciliation = await reconcileAllDomainsJob(ctx);
       } else {
         results.unmatched_cron = true;

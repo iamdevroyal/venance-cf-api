@@ -328,7 +328,7 @@ describe('Phase 6 Cloudflare Queues, DLQ & Cron Triggers', () => {
     assertChainId: async () => 4613,
     getHeadBlockNumber: async () => 12_000,
     getNativeBalance: async () => ({
-      balance: WeiAmount.fromWei('0'),
+      balance: WeiAmount.fromWei('10000000000000000000000'),
       blockNumber: 12_000,
       provider: 'https://rpc.verylabs.io',
     }),
@@ -407,6 +407,19 @@ describe('Phase 6 Cloudflare Queues, DLQ & Cron Triggers', () => {
           Authorization: `Bearer ${seller.token}`,
         },
         body: JSON.stringify({ address: sellerAddr, label: 'Seller Queue Wallet' }),
+      }),
+      env,
+      {} as ExecutionContext,
+    );
+
+    await worker.fetch(
+      new Request('https://api.venance.cc/api/v1/wallets', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${buyer.token}`,
+        },
+        body: JSON.stringify({ address: buyerAddr, label: 'Buyer Queue Wallet' }),
       }),
       env,
       {} as ExecutionContext,
@@ -636,6 +649,19 @@ describe('Phase 6 Cloudflare Queues, DLQ & Cron Triggers', () => {
           Authorization: `Bearer ${seller.token}`,
         },
         body: JSON.stringify({ address: sellerAddr, label: 'Seller Cron Wallet' }),
+      }),
+      env,
+      {} as ExecutionContext,
+    );
+
+    await worker.fetch(
+      new Request('https://api.venance.cc/api/v1/wallets', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${buyer.token}`,
+        },
+        body: JSON.stringify({ address: buyerAddr, label: 'Buyer Cron Wallet' }),
       }),
       env,
       {} as ExecutionContext,

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, lte, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, lte, ne, or, sql } from 'drizzle-orm';
 import type { KVNamespace } from '@cloudflare/workers-types';
 import {
   type SettingsResolver,
@@ -64,15 +64,19 @@ export function serializeLendingPool(pool: LendingPoolRow) {
     product_terms_version: pool.productTermsVersion,
     risk_disclosure_summary: pool.riskDisclosureSummary,
     yield_model: pool.yieldModel,
+    base_apr_bps: pool.baseAprBps,
+    utilization_multiplier_bps: pool.utilizationMultiplierBps,
     utilization_bps: utilBps,
     current_indicative_apr_bps: indicativeAprBps,
     platform_fee_bps: pool.platformFeeBps,
     capacity_wei: normalizeInt(pool.capacityWei),
     total_supplied_wei: supplied.toString(),
     total_borrowed_wei: borrowed.toString(),
+    accrued_yield_wei: normalizeInt(pool.accruedYieldWei),
     min_deposit_wei: normalizeInt(pool.minDepositWei),
     max_user_concentration_bps: pool.maxUserConcentrationBps,
     lockup_days: pool.lockupDays,
+    is_active: pool.isActive,
   };
 }
 
@@ -90,6 +94,7 @@ export function serializeLendingPosition(
     unique_suffix_wei: normalizeInt(row.uniqueSuffixWei),
     expected_deposit_wei: normalizeInt(row.expectedDepositWei),
     deposit_tx_hash: row.depositTxHash,
+    withdrawal_tx_hash: row.withdrawalTxHash,
     principal_wei: normalizeInt(row.principalWei),
     accrued_yield_wei: normalizeInt(row.accruedYieldWei),
     withdrawn_wei: normalizeInt(row.withdrawnWei),
@@ -123,6 +128,7 @@ export function serializeCollateralPosition(row: CollateralPositionRow) {
     unique_suffix_wei: normalizeInt(row.uniqueSuffixWei),
     expected_deposit_wei: normalizeInt(row.expectedDepositWei),
     deposit_tx_hash: row.depositTxHash,
+    release_tx_hash: row.releaseTxHash,
     locked_very_wei: normalizeInt(row.lockedVeryWei),
     released_very_wei: normalizeInt(row.releasedVeryWei),
     liquidated_very_wei: normalizeInt(row.liquidatedVeryWei),
@@ -219,6 +225,8 @@ export function serializeLoan(
     valuation_rate_kobo_per_very: row.valuationRateKoboPerVery,
     last_valuated_at: row.lastValuatedAt.toISOString(),
     status: row.status,
+    disbursement_status: row.disbursementStatus,
+    disbursement_reference: row.disbursementReference,
     terms_version: row.termsVersion,
     consent_accepted_at: row.consentAcceptedAt.toISOString(),
     disbursed_at: row.disbursedAt ? row.disbursedAt.toISOString() : null,
@@ -261,7 +269,7 @@ export class LendingConfigService {
     return {
       earn_enabled: this.resolver.bool('earn_enabled', false),
       loans_enabled: this.resolver.bool('loans_enabled', false),
-      min_kyc_tier: this.resolver.int('lending_min_kyc_tier', 2),
+      min_kyc_tier: this.resolver.int('lending_min_kyc_tier', 1),
       initial_ltv_bps: this.resolver.int('loans_initial_ltv_bps', 5000),
       margin_call_ltv_bps: this.resolver.int('loans_margin_call_ltv_bps', 6500),
       liquidation_ltv_bps: this.resolver.int('loans_liquidation_ltv_bps', 7500),
@@ -273,6 +281,7 @@ export class LendingConfigService {
       earn_platform_fee_bps: this.resolver.int('earn_platform_fee_bps', 1000),
       min_loan_ngn_kobo: this.resolver.int('loans_min_ngn_kobo', 500_000),
       max_loan_ngn_kobo: this.resolver.int('loans_max_ngn_kobo', 500_000_000),
+      fallback_rate_kobo_per_very: this.resolver.int('loans_fallback_rate_kobo_per_very', 0),
       custody_segregation: {
         p2p_escrow_address: p2pEscrowAddress,
         earn_pool_address: earnAddress,
@@ -313,6 +322,15 @@ export class LendingConfigService {
       );
     }
 
+    const nextMinLoan = Number(updates.min_loan_ngn_kobo ?? before.min_loan_ngn_kobo);
+    const nextMaxLoan = Number(updates.max_loan_ngn_kobo ?? before.max_loan_ngn_kobo);
+    if (nextMinLoan <= 0 || nextMaxLoan < nextMinLoan) {
+      throwFieldError(
+        'min_loan_ngn_kobo',
+        'Loan limits must satisfy 0 < min_loan_ngn_kobo <= max_loan_ngn_kobo.',
+      );
+    }
+
     const mapping: Record<string, { key: string; type: 'boolean' | 'integer' }> = {
       earn_enabled: { key: 'earn_enabled', type: 'boolean' },
       loans_enabled: { key: 'loans_enabled', type: 'boolean' },
@@ -326,6 +344,12 @@ export class LendingConfigService {
       cure_period_hours: { key: 'loans_cure_period_hours', type: 'integer' },
       stale_price_ttl_minutes: { key: 'loans_stale_price_ttl_minutes', type: 'integer' },
       earn_platform_fee_bps: { key: 'earn_platform_fee_bps', type: 'integer' },
+      min_loan_ngn_kobo: { key: 'loans_min_ngn_kobo', type: 'integer' },
+      max_loan_ngn_kobo: { key: 'loans_max_ngn_kobo', type: 'integer' },
+      fallback_rate_kobo_per_very: {
+        key: 'loans_fallback_rate_kobo_per_very',
+        type: 'integer',
+      },
     };
 
     const nextConfig = { ...before };
@@ -350,6 +374,15 @@ export class LendingConfigService {
 
         (nextConfig as Record<string, unknown>)[inputKey] =
           meta.type === 'boolean' ? Boolean(raw) : Number(raw);
+      }
+
+      if (updates.earn_platform_fee_bps !== undefined) {
+        await txDb
+          .update(lendingPools)
+          .set({
+            platformFeeBps: Number(updates.earn_platform_fee_bps),
+            updatedAt: new Date(),
+          });
       }
 
       await recordAdminAudit(txDb, {
@@ -394,9 +427,13 @@ async function isTxHashUsedElsewhere(
     .select({ id: lendingPositions.id })
     .from(lendingPositions)
     .where(
-      currentTable === 'lending_position'
-        ? and(eq(lendingPositions.depositTxHash, txHash), ne(lendingPositions.id, currentId))
-        : eq(lendingPositions.depositTxHash, txHash),
+      and(
+        or(
+          eq(lendingPositions.depositTxHash, txHash),
+          eq(lendingPositions.withdrawalTxHash, txHash),
+        ),
+        currentTable === 'lending_position' ? ne(lendingPositions.id, currentId) : sql`TRUE`,
+      ),
     )
     .limit(1);
   if (inEarn) return true;
@@ -405,9 +442,13 @@ async function isTxHashUsedElsewhere(
     .select({ id: collateralPositions.id })
     .from(collateralPositions)
     .where(
-      currentTable === 'collateral_position'
-        ? and(eq(collateralPositions.depositTxHash, txHash), ne(collateralPositions.id, currentId))
-        : eq(collateralPositions.depositTxHash, txHash),
+      and(
+        or(
+          eq(collateralPositions.depositTxHash, txHash),
+          eq(collateralPositions.releaseTxHash, txHash),
+        ),
+        currentTable === 'collateral_position' ? ne(collateralPositions.id, currentId) : sql`TRUE`,
+      ),
     )
     .limit(1);
   return Boolean(inCol);
@@ -898,11 +939,10 @@ export class EarnPoolService {
         .update(lendingPositions)
         .set({
           withdrawnWei: totalPayout.toString(),
-          status: 'withdrawn',
+          status: 'payout_pending',
           withdrawalRequestedAt: lockedPos.withdrawal_requested_at
             ? parsePgTimestamp(lockedPos.withdrawal_requested_at)
             : now,
-          withdrawnAt: now,
           withdrawalJournalId: journal.id,
           updatedAt: now,
         })
@@ -910,6 +950,445 @@ export class EarnPoolService {
         .returning();
 
       return withdrawn!;
+    });
+
+    const [pool] = await this.db
+      .select()
+      .from(lendingPools)
+      .where(eq(lendingPools.id, updated.poolId))
+      .limit(1);
+
+    return serializeLendingPosition(updated, pool ?? null);
+  }
+
+  public async updatePool(
+    poolId: number,
+    updates: {
+      base_apr_bps?: number;
+      utilization_multiplier_bps?: number;
+      platform_fee_bps?: number;
+      capacity_wei?: string;
+      min_deposit_wei?: string;
+      max_user_concentration_bps?: number;
+      lockup_days?: number;
+      is_active?: boolean;
+    },
+    staff: StaffUserRow,
+    reason: string,
+    auditContext?: { ipAddress: string; userAgent: string | null },
+  ) {
+    return this.db.transaction(async (txDb) => {
+      const [existing] = await txDb
+        .select()
+        .from(lendingPools)
+        .where(eq(lendingPools.id, poolId))
+        .limit(1);
+
+      if (!existing) {
+        throw new AppHttpError(404, 'Lending pool not found.');
+      }
+
+      const now = new Date();
+      const patch: Partial<typeof lendingPools.$inferInsert> = { updatedAt: now };
+      if (updates.base_apr_bps !== undefined) patch.baseAprBps = updates.base_apr_bps;
+      if (updates.utilization_multiplier_bps !== undefined) {
+        patch.utilizationMultiplierBps = updates.utilization_multiplier_bps;
+      }
+      if (updates.platform_fee_bps !== undefined) {
+        patch.platformFeeBps = updates.platform_fee_bps;
+        await storeEncryptedOrPlainSetting(
+          txDb,
+          this.env,
+          staff.id,
+          'earn_platform_fee_bps',
+          String(updates.platform_fee_bps),
+          'integer',
+          null,
+          false,
+        );
+      }
+      if (updates.capacity_wei !== undefined) patch.capacityWei = updates.capacity_wei;
+      if (updates.min_deposit_wei !== undefined) patch.minDepositWei = updates.min_deposit_wei;
+      if (updates.max_user_concentration_bps !== undefined) {
+        patch.maxUserConcentrationBps = updates.max_user_concentration_bps;
+      }
+      if (updates.lockup_days !== undefined) patch.lockupDays = updates.lockup_days;
+      if (updates.is_active !== undefined) patch.isActive = updates.is_active;
+
+      const [updated] = await txDb
+        .update(lendingPools)
+        .set(patch)
+        .where(eq(lendingPools.id, poolId))
+        .returning();
+
+      await recordAdminAudit(txDb, {
+        actorType: STAFF_TOKENABLE_TYPE,
+        actorId: staff.id,
+        action: 'earn.pool_updated',
+        targetType: 'App\\Domains\\EarnLending\\Models\\LendingPool',
+        targetId: poolId,
+        reason,
+        beforeState: serializeLendingPool(existing),
+        afterState: serializeLendingPool(updated!),
+        ipAddress: auditContext?.ipAddress,
+        userAgent: auditContext?.userAgent,
+      });
+
+      return serializeLendingPool(updated!);
+    });
+  }
+
+  public async adjustTreasuryYieldReserve(
+    operation: 'deposit' | 'withdraw',
+    amountWei: string,
+    staff: StaffUserRow,
+    reason: string,
+    idempotencyKey: string,
+    auditContext?: { ipAddress: string; userAgent: string | null },
+  ) {
+    const cleanWei = normalizeInt(amountWei);
+    if (!/^\d+$/.test(cleanWei) || BigInt(cleanWei) <= 0n) {
+      throwFieldError('amount_wei', 'Specify positive amount_wei for Earn treasury reserve.');
+    }
+
+    return this.db.transaction(async (txDb) => {
+      const rows = (await txDb.execute(sql`
+        SELECT id, code, balance_base_units FROM ledger_accounts WHERE code = 'earn_yield_reserve_very' FOR UPDATE
+      `)) as unknown as Array<Record<string, unknown>>;
+      const acct = rows[0];
+      if (!acct) {
+        throw new Error('earn_yield_reserve_very account missing.');
+      }
+
+      const beforeBal = normalizeInt(String(acct.balance_base_units));
+      if (operation === 'withdraw' && BigInt(beforeBal) < BigInt(cleanWei)) {
+        throwFieldError('amount_wei', 'Insufficient Earn treasury yield reserve balance for withdrawal.');
+      }
+
+      const lines: LedgerPostingLine[] =
+        operation === 'deposit'
+          ? [
+              {
+                accountCode: 'earn_pool_asset_very',
+                direction: 'debit',
+                assetCode: 'VERY',
+                amountBaseUnits: cleanWei,
+              },
+              {
+                accountCode: 'earn_yield_reserve_very',
+                direction: 'credit',
+                assetCode: 'VERY',
+                amountBaseUnits: cleanWei,
+              },
+            ]
+          : [
+              {
+                accountCode: 'earn_yield_reserve_very',
+                direction: 'debit',
+                assetCode: 'VERY',
+                amountBaseUnits: cleanWei,
+              },
+              {
+                accountCode: 'earn_pool_asset_very',
+                direction: 'credit',
+                assetCode: 'VERY',
+                amountBaseUnits: cleanWei,
+              },
+            ];
+
+      const { journal } = await this.ledger.postJournal(
+        {
+          idempotencyKey: `earn_treasury_reserve:${operation}:${idempotencyKey}`,
+          description: `Earn treasury yield reserve ${operation}: ${reason}`,
+          lines,
+          referenceType: 'App\\Domains\\Ledger\\Models\\LedgerAccount',
+          referenceId: String(acct.id),
+          postedByType: STAFF_TOKENABLE_TYPE,
+          postedById: staff.id,
+        },
+        txDb,
+      );
+
+      const [updated] = await txDb
+        .select()
+        .from(ledgerAccounts)
+        .where(eq(ledgerAccounts.id, Number(acct.id)))
+        .limit(1);
+      const afterBal = normalizeInt(updated?.balanceBaseUnits);
+
+      await recordAdminAudit(txDb, {
+        actorType: STAFF_TOKENABLE_TYPE,
+        actorId: staff.id,
+        action: `earn.treasury_reserve_${operation}`,
+        targetType: 'App\\Domains\\Ledger\\Models\\LedgerAccount',
+        targetId: 'earn_yield_reserve_very',
+        reason,
+        beforeState: { balance_wei: beforeBal },
+        afterState: { balance_wei: afterBal, journal_id: journal.id },
+        ipAddress: auditContext?.ipAddress,
+        userAgent: auditContext?.userAgent,
+      });
+
+      return {
+        account_code: 'earn_yield_reserve_very',
+        balance_wei: afterBal,
+        journal_id: journal.id,
+      };
+    });
+  }
+
+  public async accrueDailyTreasuryYield(staffId?: number | null, dateKey?: string) {
+    const dayKey = dateKey?.trim() || new Date().toISOString().slice(0, 10);
+    const activePositions = await this.db
+      .select()
+      .from(lendingPositions)
+      .where(eq(lendingPositions.status, 'active'))
+      .orderBy(asc(lendingPositions.id));
+
+    let credited = 0;
+    let skipped = 0;
+    let insufficientReserve = false;
+
+    for (const pos of activePositions) {
+      const principal = BigInt(normalizeInt(pos.principalWei));
+      if (principal <= 0n) {
+        skipped++;
+        continue;
+      }
+
+      const idempKey = `earn_daily_yield:${dayKey}:${pos.id}`;
+      const res = await this.db.transaction(async (txDb) => {
+        const posRows = (await txDb.execute(sql`
+          SELECT id, pool_id, status, principal_wei, accrued_yield_wei FROM lending_positions WHERE id = ${pos.id} FOR UPDATE
+        `)) as unknown as Array<{
+          id: number;
+          pool_id: number;
+          status: string;
+          principal_wei: string;
+          accrued_yield_wei: string;
+        }>;
+        const lockedPos = posRows[0];
+        if (!lockedPos || lockedPos.status !== 'active') {
+          return 'skip' as const;
+        }
+
+        const poolRows = (await txDb.execute(sql`
+          SELECT * FROM lending_pools WHERE id = ${lockedPos.pool_id} FOR UPDATE
+        `)) as unknown as Array<Record<string, unknown>>;
+        const rawPool = poolRows[0];
+        if (!rawPool) return 'skip' as const;
+
+        const existingJournal = (await txDb.execute(sql`
+          SELECT id FROM ledger_journals WHERE idempotency_key = ${idempKey} LIMIT 1
+        `)) as unknown as Array<{ id: number }>;
+        if (existingJournal[0]) {
+          return 'skip' as const;
+        }
+
+        const supplied = BigInt(normalizeInt(String(rawPool.total_supplied_wei)));
+        const borrowed = BigInt(normalizeInt(String(rawPool.total_borrowed_wei)));
+        const baseAprBps = Number(rawPool.base_apr_bps);
+        const multBps = Number(rawPool.utilization_multiplier_bps);
+        const poolPlatformFeeBps = Number(rawPool.platform_fee_bps);
+        const utilBps = supplied > 0n ? Number((borrowed * 10_000n) / supplied) : 0;
+        const indicativeAprBps = baseAprBps + Math.round((utilBps / 10_000) * multBps);
+        if (indicativeAprBps <= 0) return 'skip' as const;
+
+        const grossWei = ((principal * BigInt(indicativeAprBps)) / 10_000n) / 365n;
+        if (grossWei <= 0n) return 'skip' as const;
+
+        const feeBps = Math.max(
+          0,
+          Math.min(5000, this.resolver.int('earn_platform_fee_bps', poolPlatformFeeBps)),
+        );
+        const feeWei = (grossWei * BigInt(feeBps)) / 10_000n;
+        const netWei = grossWei - feeWei;
+
+        const resRows = (await txDb.execute(sql`
+          SELECT id, balance_base_units FROM ledger_accounts WHERE code = 'earn_yield_reserve_very' FOR UPDATE
+        `)) as unknown as Array<{ id: number; balance_base_units: string }>;
+        const reserveWei = BigInt(normalizeInt(resRows[0]?.balance_base_units));
+        if (reserveWei < grossWei) {
+          return 'insufficient' as const;
+        }
+
+        const lines: LedgerPostingLine[] = [
+          {
+            accountCode: 'earn_yield_reserve_very',
+            direction: 'debit',
+            assetCode: 'VERY',
+            amountBaseUnits: grossWei.toString(),
+          },
+        ];
+        if (netWei > 0n) {
+          lines.push({
+            accountCode: 'earn_user_yield_payable',
+            direction: 'credit',
+            assetCode: 'VERY',
+            amountBaseUnits: netWei.toString(),
+          });
+        }
+        if (feeWei > 0n) {
+          lines.push({
+            accountCode: 'earn_fee_revenue_very',
+            direction: 'credit',
+            assetCode: 'VERY',
+            amountBaseUnits: feeWei.toString(),
+          });
+        }
+
+        await this.ledger.postJournal(
+          {
+            idempotencyKey: idempKey,
+            description: `Daily Earn yield accrual (${dayKey}) for position #${pos.id}`,
+            lines,
+            referenceType: 'App\\Domains\\EarnLending\\Models\\LendingPosition',
+            referenceId: String(pos.id),
+            postedByType: staffId ? STAFF_TOKENABLE_TYPE : 'System',
+            postedById: staffId ?? null,
+          },
+          txDb,
+        );
+
+        const now = new Date();
+        const nextPosYield = BigInt(normalizeInt(String(lockedPos.accrued_yield_wei))) + netWei;
+        const nextPoolYield =
+          BigInt(normalizeInt(String(rawPool.accrued_yield_wei))) + netWei;
+        await txDb
+          .update(lendingPositions)
+          .set({ accruedYieldWei: nextPosYield.toString(), updatedAt: now })
+          .where(eq(lendingPositions.id, pos.id));
+        await txDb
+          .update(lendingPools)
+          .set({ accruedYieldWei: nextPoolYield.toString(), updatedAt: now })
+          .where(eq(lendingPools.id, Number(rawPool.id)));
+
+        return 'credited' as const;
+      });
+
+      if (res === 'credited') credited++;
+      else if (res === 'insufficient') {
+        insufficientReserve = true;
+        skipped++;
+      } else skipped++;
+    }
+
+    if (insufficientReserve) {
+      const now = new Date();
+      await this.db.insert(riskAlerts).values({
+        alertType: 'earn_treasury_yield_reserve_low',
+        severity: 'high',
+        status: 'open',
+        details: { date: dayKey, credited, skipped },
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    return { date: dayKey, credited, skipped, insufficient_reserve: insufficientReserve };
+  }
+
+  public async manualSettleWithdrawal(
+    positionId: number,
+    rawTxHash: string,
+    staff: StaffUserRow,
+    reason: string,
+    auditContext?: { ipAddress: string; userAgent: string | null },
+  ) {
+    const txHash = rawTxHash.trim().toLowerCase();
+    if (!/^0x[0-9a-f]{64}$/.test(txHash)) {
+      throwFieldError('tx_hash', 'Provide a valid 66-character VeryChain tx hash (0x...).');
+    }
+
+    const [position] = await this.db
+      .select()
+      .from(lendingPositions)
+      .where(eq(lendingPositions.id, positionId))
+      .limit(1);
+    if (!position) {
+      throw new AppHttpError(404, 'Lending position not found.');
+    }
+
+    if (position.status === 'withdrawn' && position.withdrawalTxHash === txHash) {
+      const [pool] = await this.db
+        .select()
+        .from(lendingPools)
+        .where(eq(lendingPools.id, position.poolId))
+        .limit(1);
+      return serializeLendingPosition(position, pool ?? null);
+    }
+
+    if (position.status !== 'payout_pending') {
+      throwFieldError(
+        'position',
+        `Position status ${position.status} is not awaiting manual Earn payout settlement.`,
+      );
+    }
+
+    if (await isTxHashUsedElsewhere(this.db, txHash, 'lending_position', position.id)) {
+      throwFieldError('tx_hash', 'This transaction hash is already allocated elsewhere.');
+    }
+
+    const earnPoolAddress = this.config.current().custody_segregation.earn_pool_address;
+    const expectedWei = normalizeInt(position.withdrawnWei);
+    const chainTx = await this.gateway.getTransactionDetails(txHash);
+    if (!chainTx) {
+      throwFieldError('tx_hash', 'Payout transaction not yet found on VeryChain RPC.');
+    }
+
+    const requiredChainId = this.resolver.int('verychain_chain_id', 4613);
+    if (chainTx.chainId !== requiredChainId || chainTx.receiptSucceeded !== true) {
+      throwFieldError('tx_hash', 'Payout transaction failed or does not match VeryChain Chain ID 4613.');
+    }
+    if (chainTx.fromAddress.toLowerCase() !== earnPoolAddress.toLowerCase()) {
+      throwFieldError('tx_hash', 'Payout must originate from the segregated EARN_POOL_ADDRESS.');
+    }
+    if ((chainTx.toAddress ?? '').toLowerCase() !== position.senderLinkedAddress.toLowerCase()) {
+      throwFieldError('tx_hash', 'Payout destination does not match customer linked wallet.');
+    }
+    if (chainTx.value.toWei() !== expectedWei) {
+      throwFieldError('tx_hash', `Payout amount mismatch: expected exact ${expectedWei} wei.`);
+    }
+
+    const requiredConfs = Math.max(1, this.resolver.int('verychain_confirmations_required', 12));
+    if (chainTx.confirmations < requiredConfs) {
+      throwFieldError(
+        'tx_hash',
+        `Transaction needs ${requiredConfs} confirmations (currently ${chainTx.confirmations}).`,
+      );
+    }
+
+    const updated = await this.db.transaction(async (txDb) => {
+      const now = new Date();
+      const [saved] = await txDb
+        .update(lendingPositions)
+        .set({
+          withdrawalTxHash: txHash,
+          status: 'withdrawn',
+          withdrawnAt: now,
+          updatedAt: now,
+        })
+        .where(and(eq(lendingPositions.id, position.id), eq(lendingPositions.status, 'payout_pending')))
+        .returning();
+
+      if (!saved) {
+        throwFieldError('position', 'Earn withdrawal is no longer awaiting settlement.');
+      }
+
+      await recordAdminAudit(txDb, {
+        actorType: STAFF_TOKENABLE_TYPE,
+        actorId: staff.id,
+        action: 'earn.withdrawal_settled',
+        targetType: 'App\\Domains\\EarnLending\\Models\\LendingPosition',
+        targetId: position.id,
+        reason,
+        beforeState: { status: 'payout_pending' },
+        afterState: { status: 'withdrawn', withdrawal_tx_hash: txHash, withdrawn_wei: expectedWei },
+        ipAddress: auditContext?.ipAddress,
+        userAgent: auditContext?.userAgent,
+      });
+
+      return saved;
     });
 
     const [pool] = await this.db
@@ -1306,6 +1785,7 @@ export class CollateralLoanService {
         .set({
           feeNgnKobo: feeKobo,
           status: 'active',
+          disbursementStatus: 'awaiting_manual_disbursement',
           disbursedAt: now,
           dueAt,
           disbursementJournalId: journal.id,
@@ -1321,14 +1801,39 @@ export class CollateralLoanService {
         .where(eq(userPayoutAccounts.id, loan.payoutAccountId))
         .limit(1);
       if (payout) {
-        await this.paymentGateway.sendNgnPayout(
-          payout.bankCode,
-          payout.accountNumber,
-          payout.accountName,
-          netDisbursement,
-          `lon_${loan.reference.toLowerCase()}`,
-          `Venance Collateral Loan ${loan.reference}`,
-        );
+        try {
+          const transfer = await this.paymentGateway.sendNgnPayout(
+            payout.bankCode,
+            payout.accountNumber,
+            payout.accountName,
+            netDisbursement,
+            `lon_${loan.reference.toLowerCase()}`,
+            `Venance Collateral Loan ${loan.reference}`,
+          );
+          await this.db
+            .update(loans)
+            .set({
+              disbursementStatus: 'paid',
+              disbursementReference: transfer.transfer_code || transfer.reference,
+              updatedAt: new Date(),
+            })
+            .where(eq(loans.id, loan.id));
+        } catch (err) {
+          const now = new Date();
+          await this.db.insert(riskAlerts).values({
+            userId: loan.userId,
+            alertType: 'loan_paystack_disbursement_failed',
+            severity: 'high',
+            status: 'open',
+            details: {
+              loan_id: loan.id,
+              reference: loan.reference,
+              error: err instanceof Error ? err.message : String(err),
+            },
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
       }
     }
 
@@ -1568,8 +2073,8 @@ export class CollateralLoanService {
           .set({
             releasedVeryWei: lockedWei,
             lockedVeryWei: '0',
-            status: 'released',
-            releasedAt: now,
+            status: 'payout_pending',
+            releasedAt: null,
             updatedAt: now,
           })
           .where(eq(collateralPositions.id, Number(lockedCol.id)));
@@ -1955,8 +2460,8 @@ export class CollateralLoanService {
           liquidatedVeryWei: liquidatedWei.toString(),
           releasedVeryWei: surplusWei.toString(),
           lockedVeryWei: '0',
-          status: 'liquidated',
-          releasedAt: surplusWei > 0n ? now : null,
+          status: surplusWei > 0n ? 'payout_pending' : 'liquidated',
+          releasedAt: null,
           updatedAt: now,
         })
         .where(eq(collateralPositions.id, colId));
@@ -2126,6 +2631,9 @@ export class CollateralLoanService {
     const codes = [
       'earn_pool_asset_very',
       'earn_user_principal_liability',
+      'earn_yield_reserve_very',
+      'earn_user_yield_payable',
+      'earn_fee_revenue_very',
       'collateral_vault_asset_very',
       'collateral_user_liability_very',
       'lending_capital_ngn',
@@ -2180,6 +2688,9 @@ export class CollateralLoanService {
       balances: {
         earn_pool_asset_very_wei: bal('earn_pool_asset_very'),
         earn_user_principal_liability_wei: bal('earn_user_principal_liability'),
+        earn_yield_reserve_very_wei: bal('earn_yield_reserve_very'),
+        earn_user_yield_payable_wei: bal('earn_user_yield_payable'),
+        earn_fee_revenue_very_wei: bal('earn_fee_revenue_very'),
         collateral_vault_asset_very_wei: bal('collateral_vault_asset_very'),
         collateral_user_liability_very_wei: bal('collateral_user_liability_very'),
         lending_capital_ngn_kobo: bal('lending_capital_ngn'),
@@ -2374,22 +2885,231 @@ export class CollateralLoanService {
     return Number((annual * BigInt(elapsedDays)) / 365n);
   }
 
-  private async resolveFreshMarketRateOrFail(stalePriceTtlMinutes: number): Promise<number> {
-    const snapshot = await this.marketData.getCachedIndicators('24h');
-    const rate = snapshot.median_price_kobo ? Number(snapshot.median_price_kobo) : 0;
-    const tradeCount = Number(snapshot.trade_count ?? 0);
-    const calculatedAt = snapshot.calculated_at ? new Date(snapshot.calculated_at) : null;
-    const cutoff = Date.now() - Math.max(1, stalePriceTtlMinutes) * 60_000;
-    const isFresh = calculatedAt !== null && calculatedAt.getTime() >= cutoff;
+  public async confirmLoanDisbursement(
+    loanId: number,
+    bankReference: string,
+    staff: StaffUserRow,
+    reason: string,
+    auditContext?: { ipAddress: string; userAgent: string | null },
+  ) {
+    const cleanRef = bankReference.trim();
+    if (!cleanRef) {
+      throwFieldError('disbursement_reference', 'Provide the bank transfer reference.');
+    }
 
-    if (rate <= 0 || tradeCount < 3 || !isFresh) {
+    await this.db.transaction(async (txDb) => {
+      const rows = (await txDb.execute(sql`
+        SELECT id, reference, status, disbursement_status FROM loans WHERE id = ${loanId} FOR UPDATE
+      `)) as unknown as Array<{
+        id: number;
+        reference: string;
+        status: string;
+        disbursement_status: string;
+      }>;
+      const locked = rows[0];
+      if (!locked) {
+        throw new AppHttpError(404, 'Loan not found.');
+      }
+      if (locked.disbursement_status === 'paid') {
+        return;
+      }
+      if (locked.status !== 'active' && locked.status !== 'margin_call') {
+        throwFieldError('loan', `Loan status ${locked.status} cannot confirm NGN disbursement.`);
+      }
+
+      const now = new Date();
+      await txDb
+        .update(loans)
+        .set({
+          disbursementStatus: 'paid',
+          disbursementReference: cleanRef,
+          updatedAt: now,
+        })
+        .where(eq(loans.id, loanId));
+
+      await recordAdminAudit(txDb, {
+        actorType: STAFF_TOKENABLE_TYPE,
+        actorId: staff.id,
+        action: 'loan.disbursement_confirmed',
+        targetType: 'App\\Domains\\EarnLending\\Models\\Loan',
+        targetId: loanId,
+        reason,
+        beforeState: { disbursement_status: locked.disbursement_status },
+        afterState: { disbursement_status: 'paid', disbursement_reference: cleanRef },
+        ipAddress: auditContext?.ipAddress,
+        userAgent: auditContext?.userAgent,
+      });
+    });
+
+    return this.loadLoanWithRelations(loanId);
+  }
+
+  public async manualSettleCollateralRelease(
+    collateralPositionId: number,
+    rawTxHash: string,
+    staff: StaffUserRow,
+    reason: string,
+    auditContext?: { ipAddress: string; userAgent: string | null },
+  ) {
+    const txHash = rawTxHash.trim().toLowerCase();
+    if (!/^0x[0-9a-f]{64}$/.test(txHash)) {
+      throwFieldError('tx_hash', 'Provide a valid 66-character VeryChain tx hash (0x...).');
+    }
+
+    const [col] = await this.db
+      .select()
+      .from(collateralPositions)
+      .where(eq(collateralPositions.id, collateralPositionId))
+      .limit(1);
+    if (!col) {
+      throw new AppHttpError(404, 'Collateral position not found.');
+    }
+
+    if (col.status === 'released' && col.releaseTxHash === txHash) {
+      return serializeCollateralPosition(col);
+    }
+
+    if (col.status !== 'payout_pending') {
       throwFieldError(
-        'valuation',
-        'Collateral market price feed is thin or stale; new collateral borrowing is paused until healthy price discovery resumes.',
+        'collateral',
+        `Collateral status ${col.status} is not awaiting manual release settlement.`,
       );
     }
 
-    return rate;
+    if (await isTxHashUsedElsewhere(this.db, txHash, 'collateral_position', col.id)) {
+      throwFieldError('tx_hash', 'This transaction hash is already allocated elsewhere.');
+    }
+
+    const vaultAddress = this.config.current().custody_segregation.collateral_vault_address;
+    const expectedReleaseWei = normalizeInt(col.releasedVeryWei);
+    if (BigInt(expectedReleaseWei) <= 0n) {
+      throwFieldError('collateral', 'Pending collateral release amount is zero.');
+    }
+
+    const chainTx = await this.gateway.getTransactionDetails(txHash);
+    if (!chainTx) {
+      throwFieldError('tx_hash', 'Release transaction not yet found on VeryChain RPC.');
+    }
+
+    const requiredChainId = this.resolver.int('verychain_chain_id', 4613);
+    if (chainTx.chainId !== requiredChainId || chainTx.receiptSucceeded !== true) {
+      throwFieldError('tx_hash', 'Release transaction failed or does not match VeryChain Chain ID 4613.');
+    }
+    if (chainTx.fromAddress.toLowerCase() !== vaultAddress.toLowerCase()) {
+      throwFieldError('tx_hash', 'Release must originate from COLLATERAL_VAULT_ADDRESS.');
+    }
+    if ((chainTx.toAddress ?? '').toLowerCase() !== col.senderLinkedAddress.toLowerCase()) {
+      throwFieldError('tx_hash', 'Release destination does not match borrower linked wallet.');
+    }
+    if (chainTx.value.toWei() !== expectedReleaseWei) {
+      throwFieldError('tx_hash', `Release amount mismatch: expected exact ${expectedReleaseWei} wei.`);
+    }
+
+    const requiredConfs = Math.max(1, this.resolver.int('verychain_confirmations_required', 12));
+    if (chainTx.confirmations < requiredConfs) {
+      throwFieldError(
+        'tx_hash',
+        `Transaction needs ${requiredConfs} confirmations (currently ${chainTx.confirmations}).`,
+      );
+    }
+
+    const updated = await this.db.transaction(async (txDb) => {
+      const now = new Date();
+      const [saved] = await txDb
+        .update(collateralPositions)
+        .set({
+          releaseTxHash: txHash,
+          status: 'released',
+          releasedAt: now,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(collateralPositions.id, col.id),
+            eq(collateralPositions.status, 'payout_pending'),
+          ),
+        )
+        .returning();
+
+      if (!saved) {
+        throwFieldError('collateral', 'Collateral position is no longer awaiting release.');
+      }
+
+      await recordAdminAudit(txDb, {
+        actorType: STAFF_TOKENABLE_TYPE,
+        actorId: staff.id,
+        action: 'loan.collateral_released',
+        targetType: 'App\\Domains\\EarnLending\\Models\\CollateralPosition',
+        targetId: col.id,
+        reason,
+        beforeState: { status: 'payout_pending' },
+        afterState: {
+          status: 'released',
+          release_tx_hash: txHash,
+          released_very_wei: expectedReleaseWei,
+        },
+        ipAddress: auditContext?.ipAddress,
+        userAgent: auditContext?.userAgent,
+      });
+
+      return saved;
+    });
+
+    return serializeCollateralPosition(updated);
+  }
+
+  public async getValuationSummary(stalePriceTtlMinutes?: number): Promise<{
+    rate_kobo_per_very: number | null;
+    source: 'market_24h' | 'admin_fallback' | 'unavailable';
+    trade_count: number;
+    calculated_at: string | null;
+  }> {
+    const ttl = stalePriceTtlMinutes ?? this.resolver.int('loans_stale_price_ttl_minutes', 30);
+    const snapshot = await this.marketData.getCachedIndicators('24h');
+    const rate = snapshot.median_price_kobo ? Number(snapshot.median_price_kobo) : 0;
+    const tradeCount = Number(snapshot.trade_count ?? 0);
+    const calculatedAtIso = snapshot.calculated_at ? String(snapshot.calculated_at) : null;
+    const calculatedAt = calculatedAtIso ? new Date(calculatedAtIso) : null;
+    const cutoff = Date.now() - Math.max(1, ttl) * 60_000;
+    const isFresh = calculatedAt !== null && calculatedAt.getTime() >= cutoff;
+
+    if (rate > 0 && tradeCount >= 3 && isFresh) {
+      return {
+        rate_kobo_per_very: rate,
+        source: 'market_24h',
+        trade_count: tradeCount,
+        calculated_at: calculatedAtIso,
+      };
+    }
+
+    const fallbackRate = this.resolver.int('loans_fallback_rate_kobo_per_very', 0);
+    if (fallbackRate > 0) {
+      return {
+        rate_kobo_per_very: fallbackRate,
+        source: 'admin_fallback',
+        trade_count: tradeCount,
+        calculated_at: calculatedAtIso,
+      };
+    }
+
+    return {
+      rate_kobo_per_very: null,
+      source: 'unavailable',
+      trade_count: tradeCount,
+      calculated_at: calculatedAtIso,
+    };
+  }
+
+  private async resolveFreshMarketRateOrFail(stalePriceTtlMinutes: number): Promise<number> {
+    const val = await this.getValuationSummary(stalePriceTtlMinutes);
+    if (val.rate_kobo_per_very === null || val.rate_kobo_per_very <= 0) {
+      throwFieldError(
+        'valuation',
+        'Collateral market price feed is thin or stale and no admin fallback rate is configured.',
+      );
+    }
+
+    return val.rate_kobo_per_very;
   }
 
   private async assertSufficientLendingCapital(

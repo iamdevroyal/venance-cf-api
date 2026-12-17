@@ -616,7 +616,7 @@ export const SETTINGS_CATALOG: SettingDefinition[] = [
     label: 'Lending Min KYC Tier',
     value_type: 'integer',
     is_secret: false,
-    defaultValue: () => '2',
+    defaultValue: () => '1',
     description: 'Minimum KYC tier required for Earn & Borrowing.',
   },
   {
@@ -717,6 +717,15 @@ export const SETTINGS_CATALOG: SettingDefinition[] = [
     is_secret: false,
     defaultValue: () => '500000000',
     description: 'Maximum loan disbursement principal in NGN kobo.',
+  },
+  {
+    key: 'loans_fallback_rate_kobo_per_very',
+    category: 'lending',
+    label: 'Fallback Collateral Rate (kobo/VERY)',
+    value_type: 'integer',
+    is_secret: false,
+    defaultValue: () => '0',
+    description: 'Admin fallback VERY/NGN valuation in kobo used when live 24h P2P volume has fewer than 3 valid trades or snapshot is stale (0 = disabled).',
   },
 
   // --- System ---

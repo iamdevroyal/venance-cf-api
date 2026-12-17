@@ -452,6 +452,7 @@ export const lendingPositions = pgTable(
     expectedDepositWei: numeric('expected_deposit_wei', { precision: 38, scale: 0 }).notNull(),
     openExpectedDepositLock: varchar('open_expected_deposit_lock', { length: 78 }).unique(),
     depositTxHash: varchar('deposit_tx_hash', { length: 66 }).unique(),
+    withdrawalTxHash: varchar('withdrawal_tx_hash', { length: 66 }).unique(),
     principalWei: numeric('principal_wei', { precision: 38, scale: 0 }).notNull().default('0'),
     accruedYieldWei: numeric('accrued_yield_wei', { precision: 38, scale: 0 })
       .notNull()
@@ -507,6 +508,8 @@ export const loans = pgTable(
     valuationRateKoboPerVery: bigint('valuation_rate_kobo_per_very', { mode: 'number' }).notNull(),
     lastValuatedAt: timestamp('last_valuated_at', { withTimezone: false, mode: 'date' }).notNull(),
     status: varchar('status', { length: 24 }).notNull().default('awaiting_collateral'),
+    disbursementStatus: varchar('disbursement_status', { length: 32 }).notNull().default('pending'),
+    disbursementReference: varchar('disbursement_reference', { length: 128 }),
     termsVersion: varchar('terms_version', { length: 32 }).notNull().default('2026.12.1'),
     consentAcceptedAt: timestamp('consent_accepted_at', { withTimezone: false, mode: 'date' }).notNull(),
     disbursedAt: timestamp('disbursed_at', { withTimezone: false, mode: 'date' }),
@@ -541,6 +544,7 @@ export const collateralPositions = pgTable(
     expectedDepositWei: numeric('expected_deposit_wei', { precision: 38, scale: 0 }).notNull(),
     openExpectedDepositLock: varchar('open_expected_deposit_lock', { length: 78 }).unique(),
     depositTxHash: varchar('deposit_tx_hash', { length: 66 }).unique(),
+    releaseTxHash: varchar('release_tx_hash', { length: 66 }).unique(),
     lockedVeryWei: numeric('locked_very_wei', { precision: 38, scale: 0 }).notNull().default('0'),
     releasedVeryWei: numeric('released_very_wei', { precision: 38, scale: 0 })
       .notNull()

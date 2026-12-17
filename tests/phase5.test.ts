@@ -100,6 +100,8 @@ const TOUCHED_SETTING_KEYS = [
   'collateral_vault_address',
   'payment_gateway_driver',
   'paystack_secret_key',
+  'loans_fallback_rate_kobo_per_very',
+  'earn_platform_fee_bps',
 ];
 
 let initialMaxJournalId = 0;
@@ -113,7 +115,14 @@ const initialLiquidity = new Map<
 >();
 const initialPools = new Map<
   number,
-  { supplied: string; borrowed: string; poolWalletAddress: string }
+  {
+    supplied: string;
+    borrowed: string;
+    accruedYieldWei: string;
+    poolWalletAddress: string;
+    lockupDays: number;
+    platformFeeBps: number;
+  }
 >();
 
 const cleanupUserIds: number[] = [];
@@ -183,7 +192,10 @@ beforeAll(async () => {
       initialPools.set(pool.id, {
         supplied: pool.totalSuppliedWei,
         borrowed: pool.totalBorrowedWei,
+        accruedYieldWei: pool.accruedYieldWei,
         poolWalletAddress: pool.poolWalletAddress,
+        lockupDays: pool.lockupDays,
+        platformFeeBps: pool.platformFeeBps,
       });
     }
   } finally {
@@ -315,7 +327,10 @@ afterAll(async () => {
         .set({
           totalSuppliedWei: snap.supplied,
           totalBorrowedWei: snap.borrowed,
+          accruedYieldWei: snap.accruedYieldWei,
           poolWalletAddress: snap.poolWalletAddress,
+          lockupDays: snap.lockupDays,
+          platformFeeBps: snap.platformFeeBps,
         })
         .where(eq(lendingPools.id, id));
     }
@@ -1294,6 +1309,83 @@ describe('Phase 5 Market Data, Instant Swaps, VERY Store & Segregated Earn/Lendi
       loan: { status: string; principal_ngn_kobo: number; interest_apr_bps: number };
     };
     expect(activeLoanBody.loan.status).toBe('active');
+    expect((activeLoanBody.loan as { disbursement_status?: string }).disbursement_status).toBe(
+      'awaiting_manual_disbursement',
+    );
+
+    // Admin confirms NGN bank transfer disbursement
+    const disburseConfirmRes = await app.request(
+      `https://api.venance.cc/api/v1/admin/lending/loans/${loanApplyBody.loan.id}/confirm-disbursement`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${admin.token}`,
+        },
+        body: JSON.stringify({
+          disbursement_reference: `NIP-${suffix}`,
+          reason: 'Confirmed manual bank payout for loan test',
+        }),
+      },
+      testEnv,
+    );
+    expect(disburseConfirmRes.status).toBe(200);
+    const disburseConfirmBody = (await disburseConfirmRes.json()) as {
+      loan: { disbursement_status: string; disbursement_reference: string };
+    };
+    expect(disburseConfirmBody.loan.disbursement_status).toBe('paid');
+    expect(disburseConfirmBody.loan.disbursement_reference).toBe(`NIP-${suffix}`);
+
+    // Admin updates pool lockup_days=0 for withdrawal test, funds Treasury Yield Reserve (5 VERY) and triggers daily yield accrual
+    const poolPatchRes = await app.request(
+      `https://api.venance.cc/api/v1/admin/lending/pools/${pool.id}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${admin.token}`,
+        },
+        body: JSON.stringify({
+          lockup_days: 0,
+          platform_fee_bps: 1000,
+          reason: 'Phase 5 test zero lockup and verify fee',
+        }),
+      },
+      testEnv,
+    );
+    expect(poolPatchRes.status).toBe(200);
+
+    const reserveWei = '5000000000000000000';
+    const resAdjust = await app.request(
+      'https://api.venance.cc/api/v1/admin/lending/earn/reserve/adjust',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${admin.token}`,
+        },
+        body: JSON.stringify({
+          operation: 'deposit',
+          amount_wei: reserveWei,
+          reason: 'Fund treasury yield reserve for Phase 5 accrual test',
+          idempotency_key: `earn_res_${suffix}`,
+        }),
+      },
+      testEnv,
+    );
+    expect(resAdjust.status).toBe(200);
+
+    const accrueRes = await app.request(
+      'https://api.venance.cc/api/v1/admin/lending/earn/accrue',
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${admin.token}` },
+      },
+      testEnv,
+    );
+    expect(accrueRes.status).toBe(200);
+    const accrueBody = (await accrueRes.json()) as { credited: number };
+    expect(accrueBody.credited).toBeGreaterThanOrEqual(1);
 
     // Repay full debt (principal + 1 day accrued interest; origination fee was deducted from proceeds)
     const oneDayInterestKobo = Number(
@@ -1328,16 +1420,126 @@ describe('Phase 5 Market Data, Instant Swaps, VERY Store & Segregated Earn/Lendi
     );
     expect(checkLoan.status).toBe(200);
     const checkLoanBody = (await checkLoan.json()) as {
-      loan: { status: string; collateral_position: { status: string } };
+      loan: {
+        status: string;
+        collateral_position: { id: number; status: string; released_very_wei: string };
+      };
     };
     expect(checkLoanBody.loan.status).toBe('repaid');
-    expect(checkLoanBody.loan.collateral_position.status).toBe('released');
+    expect(checkLoanBody.loan.collateral_position.status).toBe('payout_pending');
 
-    // Set mock onchain balances equal to ledger balances for reconcile-onchain verification
-    mockBalancesByAddress.set(
-      EARN_ADDR,
-      earnBody.position.expected_deposit_wei,
+    // Admin submits RPC-verified collateral return tx_hash
+    const releaseTx = `0x888800000000000000000000000000000000000000000000000000000${suffix}`;
+    cleanupTxHashes.push(releaseTx);
+    txMap.set(releaseTx.toLowerCase(), {
+      txHash: releaseTx,
+      chainId: 4613,
+      fromAddress: VAULT_ADDR,
+      toAddress: borrowerWallet,
+      value: WeiAmount.fromWei(checkLoanBody.loan.collateral_position.released_very_wei),
+      blockNumber: 9010,
+      blockHash: '0x0000000000000000000000000000000000000000000000000000000000002332',
+      receiptSucceeded: true,
+      confirmations: 15,
+      provider: 'https://rpc.verylabs.io',
+    });
+
+    const releaseSettleRes = await app.request(
+      `https://api.venance.cc/api/v1/admin/lending/collateral/${checkLoanBody.loan.collateral_position.id}/manual-settle`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${admin.token}`,
+        },
+        body: JSON.stringify({
+          tx_hash: releaseTx,
+          reason: 'Returned borrower collateral after full repayment',
+        }),
+      },
+      testEnv,
     );
+    expect(releaseSettleRes.status).toBe(200);
+    const releasedColBody = (await releaseSettleRes.json()) as {
+      collateral_position: { status: string; release_tx_hash: string };
+    };
+    expect(releasedColBody.collateral_position.status).toBe('released');
+    expect(releasedColBody.collateral_position.release_tx_hash).toBe(releaseTx);
+
+    // Clear unlocks_at on Earn position so withdrawal flow can be tested
+    const unlockHandle = createDb({ DATABASE_URL: DB_URL });
+    try {
+      await unlockHandle.db
+        .update(lendingPositions)
+        .set({ unlocksAt: new Date(Date.now() - 60_000) })
+        .where(eq(lendingPositions.id, earnBody.position.id));
+    } finally {
+      await unlockHandle.close();
+    }
+
+    const earnWithdrawRes = await app.request(
+      `https://api.venance.cc/api/v1/earn/positions/${earnBody.position.id}/withdraw`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${borrower.token}`,
+          'X-Idempotency-Key': `ewd_${suffix}`,
+        },
+        body: JSON.stringify({ idempotency_key: `ewd_${suffix}` }),
+      },
+      testEnv,
+    );
+    expect(earnWithdrawRes.status).toBe(200);
+    const ewdBody = (await earnWithdrawRes.json()) as {
+      position: { id: number; status: string; withdrawn_wei: string };
+    };
+    expect(ewdBody.position.status).toBe('payout_pending');
+
+    const earnOutTx = `0x999800000000000000000000000000000000000000000000000000000${suffix}`;
+    cleanupTxHashes.push(earnOutTx);
+    txMap.set(earnOutTx.toLowerCase(), {
+      txHash: earnOutTx,
+      chainId: 4613,
+      fromAddress: EARN_ADDR,
+      toAddress: borrowerWallet,
+      value: WeiAmount.fromWei(ewdBody.position.withdrawn_wei),
+      blockNumber: 9012,
+      blockHash: '0x0000000000000000000000000000000000000000000000000000000000002334',
+      receiptSucceeded: true,
+      confirmations: 15,
+      provider: 'https://rpc.verylabs.io',
+    });
+
+    const settleEarnRes = await app.request(
+      `https://api.venance.cc/api/v1/admin/lending/earn-withdrawals/${earnBody.position.id}/manual-settle`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${admin.token}`,
+        },
+        body: JSON.stringify({
+          tx_hash: earnOutTx,
+          reason: 'Settled Earn principal and accrued yield',
+        }),
+      },
+      testEnv,
+    );
+    expect(settleEarnRes.status).toBe(200);
+    const settledEarnBody = (await settleEarnRes.json()) as {
+      position: { status: string; withdrawal_tx_hash: string };
+    };
+    expect(settledEarnBody.position.status).toBe('withdrawn');
+    expect(settledEarnBody.position.withdrawal_tx_hash).toBe(earnOutTx);
+
+    // Set mock onchain balances equal to remaining ledger balances (reserve + fee) for reconcile-onchain verification
+    const remainingEarnLedgerWei = (
+      BigInt(reserveWei) +
+      BigInt(earnBody.position.expected_deposit_wei) -
+      BigInt(ewdBody.position.withdrawn_wei)
+    ).toString();
+    mockBalancesByAddress.set(EARN_ADDR, remainingEarnLedgerWei);
     mockBalancesByAddress.set(VAULT_ADDR, '0');
 
     const reconRes = await app.request(

@@ -112,8 +112,8 @@ describe('Phase 7 Cutover Parity, CORS & Production Contract Verification', () =
     const missing = [...laravelRoutes].filter((r) => !workersRoutes.has(r));
     const extra = [...workersRoutes].filter((r) => !laravelRoutes.has(r));
 
-    expect(laravelRoutes.size).toBe(113);
-    expect(workersRoutes.size).toBe(113);
+    expect(laravelRoutes.size).toBe(123);
+    expect(workersRoutes.size).toBe(123);
     expect(missing).toEqual([]);
     expect(extra).toEqual([]);
   });

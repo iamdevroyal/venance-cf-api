@@ -21,7 +21,10 @@ import {
 } from '../domains/escrow/escrowDepositService';
 import { EscrowReconciliationService } from '../domains/escrow/escrowReconciliationService';
 import { LedgerService } from '../domains/ledger/ledgerService';
-import { CollateralLoanService } from '../domains/lending/earnLendingService';
+import {
+  CollateralLoanService,
+  EarnPoolService,
+} from '../domains/lending/earnLendingService';
 import { MarketDataService } from '../domains/market/marketService';
 import { P2POrderService } from '../domains/p2p/p2pService';
 import { StoreOrderService } from '../domains/store/storeService';
@@ -380,6 +383,16 @@ export async function monitorCollateralHealthJob(ctx: JobRuntimeContext) {
   const expired = await loanService.expireUnfundedCollateralAndEarn();
   const health = await loanService.evaluateCollateralHealth();
   return { expired, health };
+}
+
+export async function accrueDailyEarnYieldJob(ctx: JobRuntimeContext) {
+  const earnService = new EarnPoolService(
+    ctx.db,
+    ctx.resolver,
+    ctx.env,
+    ctx.gateway,
+  );
+  return earnService.accrueDailyTreasuryYield();
 }
 
 export async function refreshMarketDataJob(ctx: JobRuntimeContext) {

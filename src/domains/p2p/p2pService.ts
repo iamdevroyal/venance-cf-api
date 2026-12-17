@@ -1,5 +1,6 @@
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import type { SettingsResolver } from '../../catalog/settingsCatalog';
+import type { BlockchainGateway } from '../../clients/verychainRpc';
 import type { Database } from '../../db/client';
 import {
   escrowWalletConfiguration,
@@ -10,6 +11,7 @@ import {
   paymentRecords,
   userPayoutAccounts,
   userWalletAddresses,
+  walletBalanceSnapshots,
 } from '../../db/schema';
 import { randomHex } from '../../lib/crypto';
 import { WeiAmount } from '../../lib/precision';
@@ -66,6 +68,7 @@ export class P2PAdvertisementService {
   constructor(
     private readonly db: Database,
     private readonly resolver: SettingsResolver,
+    private readonly gateway?: BlockchainGateway,
   ) {}
 
   public async create(
@@ -95,22 +98,25 @@ export class P2PAdvertisementService {
       throwFieldError('max_order_wei', 'Invalid advertisement min/max/total quantity bounds.');
     }
 
+    const [activeWallet] = await this.db
+      .select({
+        id: userWalletAddresses.id,
+        address: userWalletAddresses.address,
+      })
+      .from(userWalletAddresses)
+      .where(
+        and(eq(userWalletAddresses.userId, maker.id), eq(userWalletAddresses.isActive, true)),
+      )
+      .limit(1);
+
+    if (!activeWallet) {
+      throwFieldError(
+        'wallet',
+        'Link an active VeryChain wallet address before posting any P2P advertisement.',
+      );
+    }
+
     if (side === 'sell') {
-      const [wallet] = await this.db
-        .select({ id: userWalletAddresses.id })
-        .from(userWalletAddresses)
-        .where(
-          and(eq(userWalletAddresses.userId, maker.id), eq(userWalletAddresses.isActive, true)),
-        )
-        .limit(1);
-
-      if (!wallet) {
-        throwFieldError(
-          'wallet',
-          'VERY sellers must link a unique VeryChain wallet address first.',
-        );
-      }
-
       if (!payoutAccountId) {
         throwFieldError(
           'payout_account_id',
@@ -136,6 +142,79 @@ export class P2PAdvertisementService {
           'payout_account_id',
           'VERY sellers must select a KYC-name-matched Nigerian payout bank account.',
         );
+      }
+
+      if (this.gateway) {
+        let onchainBalance: WeiAmount;
+        let snapshotBlock: number | null;
+        let snapshotProvider: string;
+        try {
+          const bal = await this.gateway.getNativeBalance(activeWallet.address);
+          onchainBalance = bal.balance;
+          snapshotBlock = bal.blockNumber;
+          snapshotProvider = bal.provider.slice(0, 64);
+        } catch {
+          throwFieldError(
+            'total_quantity_wei',
+            'Unable to verify your live VeryChain wallet balance right now. Please try again.',
+          );
+        }
+
+        const snapNow = new Date();
+        await this.db.insert(walletBalanceSnapshots).values({
+          walletAddressId: activeWallet.id,
+          balanceWei: onchainBalance.toWei(),
+          blockNumber: snapshotBlock,
+          rpcProvider: snapshotProvider,
+          isStale: false,
+          errorMessage: null,
+          syncedAt: snapNow,
+          createdAt: snapNow,
+          updatedAt: snapNow,
+        });
+        await this.db
+          .update(userWalletAddresses)
+          .set({ lastSyncedAt: snapNow, updatedAt: snapNow })
+          .where(eq(userWalletAddresses.id, activeWallet.id));
+
+        const [openSellAds, openSellOrders] = await Promise.all([
+          this.db
+            .select({ availableQuantityWei: p2pAdvertisements.availableQuantityWei })
+            .from(p2pAdvertisements)
+            .where(
+              and(
+                eq(p2pAdvertisements.userId, maker.id),
+                eq(p2pAdvertisements.side, 'sell'),
+                inArray(p2pAdvertisements.status, ['active', 'paused']),
+              ),
+            ),
+          this.db
+            .select({ baseVeryAmountWei: p2pOrders.baseVeryAmountWei })
+            .from(p2pOrders)
+            .where(
+              and(
+                eq(p2pOrders.verySellerId, maker.id),
+                inArray(p2pOrders.status, ['created', 'awaiting_very_deposit']),
+              ),
+            ),
+        ]);
+
+        let reservedWei = 0n;
+        for (const ad of openSellAds) {
+          reservedWei += WeiAmount.fromWei(normalizeInt(String(ad.availableQuantityWei))).toBigInt();
+        }
+        for (const ord of openSellOrders) {
+          reservedWei += WeiAmount.fromWei(normalizeInt(String(ord.baseVeryAmountWei))).toBigInt();
+        }
+
+        const onchainWei = onchainBalance.toBigInt();
+        if (reservedWei + total.toBigInt() > onchainWei) {
+          const unreservedWei = onchainWei > reservedWei ? onchainWei - reservedWei : 0n;
+          throwFieldError(
+            'total_quantity_wei',
+            `Insufficient linked VERY balance (${onchainBalance.toVeryString()} VERY on-chain; ${WeiAmount.fromWei(unreservedWei).toVeryString()} VERY unreserved after open sell ads and orders).`,
+          );
+        }
       }
     }
 
@@ -259,6 +338,24 @@ export class P2POrderService {
         throwFieldError(
           'wallet',
           'The VERY seller must have an active linked VeryChain address before opening an escrow order.',
+        );
+      }
+
+      const [buyerWallet] = await txDb
+        .select({ id: userWalletAddresses.id })
+        .from(userWalletAddresses)
+        .where(
+          and(
+            eq(userWalletAddresses.userId, veryBuyerId),
+            eq(userWalletAddresses.isActive, true),
+          ),
+        )
+        .limit(1);
+
+      if (!buyerWallet) {
+        throwFieldError(
+          'wallet',
+          'Both VERY buyer and VERY seller must have an active linked VeryChain wallet address before opening a P2P order.',
         );
       }
 

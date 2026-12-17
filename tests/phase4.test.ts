@@ -192,13 +192,14 @@ afterAll(async () => {
 
 describe('Phase 4 P2P Marketplace, Shared Escrow, Dual-Approval & Manual Settlement', () => {
   const txMap = new Map<string, ChainTransactionData>();
+  const mockBalanceByAddress = new Map<string, string>();
   const mockEscrowBalanceWei = '0';
 
   const mockGateway: BlockchainGateway = {
     assertChainId: async () => 4613,
     getHeadBlockNumber: async () => 5000,
-    getNativeBalance: async () => ({
-      balance: WeiAmount.fromWei(mockEscrowBalanceWei),
+    getNativeBalance: async (address: string) => ({
+      balance: WeiAmount.fromWei(mockBalanceByAddress.get(address.toLowerCase()) ?? mockEscrowBalanceWei),
       blockNumber: 5000,
       provider: 'https://rpc.verylabs.io',
     }),
@@ -242,8 +243,30 @@ describe('Phase 4 P2P Marketplace, Shared Escrow, Dual-Approval & Manual Settlem
     const sellerAddr = `0xaaaa00000000000000000000000000000${suffix}`;
     const buyerAddr = `0xbbbb00000000000000000000000000000${suffix}`;
     const attackerAddr = `0xcccc00000000000000000000000000000${suffix}`;
+    mockBalanceByAddress.set(sellerAddr.toLowerCase(), '8000000000000000000000');
 
-    // Link seller wallet
+    // Buyer without a linked wallet CANNOT post a buy ad or open an order
+    const unlinkedBuyAdRes = await app.request(
+      'https://api.venance.cc/api/v1/p2p/ads',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${buyer.token}`,
+        },
+        body: JSON.stringify({
+          side: 'buy',
+          price_kobo_per_very: 15000,
+          total_quantity_wei: '10000000000000000000',
+          min_order_wei: '1000000000000000000',
+          max_order_wei: '10000000000000000000',
+        }),
+      },
+      testEnv,
+    );
+    expect(unlinkedBuyAdRes.status).toBe(422);
+
+    // Link seller and buyer wallets
     const linkSeller = await app.request(
       'https://api.venance.cc/api/v1/wallets',
       {
@@ -309,6 +332,43 @@ describe('Phase 4 P2P Marketplace, Shared Escrow, Dual-Approval & Manual Settlem
     expect(goodPayout.status).toBe(201);
     const payoutBody = (await goodPayout.json()) as { payout_account: { id: number } };
 
+    // Link buyer wallet before trading
+    const linkBuyer = await app.request(
+      'https://api.venance.cc/api/v1/wallets',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${buyer.token}`,
+        },
+        body: JSON.stringify({ address: buyerAddr, label: 'Buyer Wallet' }),
+      },
+      testEnv,
+    );
+    expect(linkBuyer.status).toBe(201);
+
+    // Seller cannot list 9,000 VERY when linked wallet holds 8,000 VERY
+    const overBalanceAdRes = await app.request(
+      'https://api.venance.cc/api/v1/p2p/ads',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${seller.token}`,
+        },
+        body: JSON.stringify({
+          side: 'sell',
+          price_kobo_per_very: 15000,
+          total_quantity_wei: '9000000000000000000000',
+          min_order_wei: '1000000000000000000',
+          max_order_wei: '9000000000000000000000',
+          payout_account_id: payoutBody.payout_account.id,
+        }),
+      },
+      testEnv,
+    );
+    expect(overBalanceAdRes.status).toBe(422);
+
     // Create high-value Sell Ad (6,000 VERY > default 5,000 VERY dual-approval threshold)
     const adRes = await app.request(
       'https://api.venance.cc/api/v1/p2p/ads',
@@ -359,6 +419,7 @@ describe('Phase 4 P2P Marketplace, Shared Escrow, Dual-Approval & Manual Settlem
     const ordBody = (await ordRes.json()) as {
       order: {
         id: number;
+        reference: string;
         status: string;
         escrow_address: string;
         expected_deposit_wei: string;
@@ -368,12 +429,23 @@ describe('Phase 4 P2P Marketplace, Shared Escrow, Dual-Approval & Manual Settlem
     };
     const order = ordBody.order;
     cleanupOrderIds.push(order.id);
+    expect(order.reference).toMatch(/^VN-/);
     expect(order.status).toBe('awaiting_very_deposit');
     expect(order.ngn_payout_instructions).toBeNull();
 
-    // Order chat message
+    // Lookup order room by human reference (VN-...)
+    const refLookupRes = await app.request(
+      `https://api.venance.cc/api/v1/p2p/orders/${order.reference}`,
+      { headers: { Authorization: `Bearer ${buyer.token}` } },
+      testEnv,
+    );
+    expect(refLookupRes.status).toBe(200);
+    const refLookupBody = (await refLookupRes.json()) as { order: { id: number; reference: string } };
+    expect(refLookupBody.order.id).toBe(order.id);
+
+    // Order chat message using reference
     const chatRes = await app.request(
-      `https://api.venance.cc/api/v1/p2p/orders/${order.id}/messages`,
+      `https://api.venance.cc/api/v1/p2p/orders/${order.reference}/messages`,
       {
         method: 'POST',
         headers: {

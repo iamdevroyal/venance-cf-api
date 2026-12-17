@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, or } from 'drizzle-orm';
+import { and, asc, count, desc, eq, or, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { SettingsResolver } from '../../catalog/settingsCatalog';
@@ -45,6 +45,33 @@ function normalizeInt(numeric: string | number | null | undefined): string {
     return s.split('.')[0] || '0';
   }
   return s === '' ? '0' : s;
+}
+
+async function findP2POrderByParam(
+  db: ReturnType<typeof getDb>,
+  rawParam: string,
+): Promise<P2POrderRow | null> {
+  const clean = rawParam.trim();
+  if (/^\d+$/.test(clean)) {
+    const orderId = Number.parseInt(clean, 10);
+    if (!Number.isFinite(orderId) || orderId <= 0) {
+      return null;
+    }
+    const [row] = await db.select().from(p2pOrders).where(eq(p2pOrders.id, orderId)).limit(1);
+    return row ?? null;
+  }
+
+  if (!/^VN-[A-Z0-9_-]{4,32}$/i.test(clean)) {
+    return null;
+  }
+
+  const [row] = await db
+    .select()
+    .from(p2pOrders)
+    .where(sql`UPPER(${p2pOrders.reference}) = ${clean.toUpperCase()}`)
+    .limit(1);
+
+  return row ?? null;
 }
 
 const SETTLEMENT_UNLOCKED_STATUSES = new Set<OrderStatus>([
@@ -187,7 +214,8 @@ export function createCustomerP2PRoutes(
       await readJsonBody(c),
     );
 
-    const service = new P2PAdvertisementService(db, resolver);
+    const gateway = gatewayFactory ? gatewayFactory(resolver) : new VeryChainRpcClient(resolver);
+    const service = new P2PAdvertisementService(db, resolver, gateway);
     const ad = await service.create(
       user,
       input.side,
@@ -283,27 +311,12 @@ export function createCustomerP2PRoutes(
   router.get('/orders/:order', async (c) => {
     const db = getDb(c);
     const user = c.get('customer')!;
-    const orderId = Number.parseInt(c.req.param('order'), 10);
-    if (!Number.isFinite(orderId) || orderId <= 0) {
+    const found = await findP2POrderByParam(db, c.req.param('order'));
+    if (!found || (found.makerId !== user.id && found.takerId !== user.id)) {
       return c.json({ message: 'Order not found.' }, 404);
     }
 
-    const [order] = await db
-      .select()
-      .from(p2pOrders)
-      .where(
-        and(
-          eq(p2pOrders.id, orderId),
-          or(eq(p2pOrders.makerId, user.id), eq(p2pOrders.takerId, user.id)),
-        ),
-      )
-      .limit(1);
-
-    if (!order) {
-      return c.json({ message: 'Order not found.' }, 404);
-    }
-
-    const [formatted] = await formatOrders(db, [order]);
+    const [formatted] = await formatOrders(db, [found]);
     return c.json({ order: formatted });
   });
 
@@ -313,16 +326,7 @@ export function createCustomerP2PRoutes(
     async (c) => {
       const db = getDb(c);
       const user = c.get('customer')!;
-      const orderId = Number.parseInt(c.req.param('order'), 10);
-      if (!Number.isFinite(orderId) || orderId <= 0) {
-        return c.json({ message: 'Order not found.' }, 404);
-      }
-
-      const [order] = await db
-        .select()
-        .from(p2pOrders)
-        .where(eq(p2pOrders.id, orderId))
-        .limit(1);
+      const order = await findP2POrderByParam(db, c.req.param('order'));
 
       if (!order) {
         return c.json({ message: 'Order not found.' }, 404);
@@ -360,14 +364,14 @@ export function createCustomerP2PRoutes(
   router.post('/orders/:order/cancel', async (c) => {
     const db = getDb(c);
     const user = c.get('customer')!;
-    const orderId = Number.parseInt(c.req.param('order'), 10);
-    if (!Number.isFinite(orderId) || orderId <= 0) {
+    const found = await findP2POrderByParam(db, c.req.param('order'));
+    if (!found) {
       return c.json({ message: 'Order not found.' }, 404);
     }
 
     const resolver = await SettingsResolver.load(db, c.env);
     const orderService = new P2POrderService(db, resolver);
-    const updated = await orderService.cancelBeforeDeposit(orderId, user);
+    const updated = await orderService.cancelBeforeDeposit(found.id, user);
     const [formatted] = await formatOrders(db, [updated]);
 
     return c.json({ order: formatted });
@@ -376,8 +380,8 @@ export function createCustomerP2PRoutes(
   router.post('/orders/:order/payment-sent', async (c) => {
     const db = getDb(c);
     const user = c.get('customer')!;
-    const orderId = Number.parseInt(c.req.param('order'), 10);
-    if (!Number.isFinite(orderId) || orderId <= 0) {
+    const found = await findP2POrderByParam(db, c.req.param('order'));
+    if (!found) {
       return c.json({ message: 'Order not found.' }, 404);
     }
 
@@ -393,7 +397,7 @@ export function createCustomerP2PRoutes(
     const resolver = await SettingsResolver.load(db, c.env);
     const orderService = new P2POrderService(db, resolver);
     const updated = await orderService.markPaymentSent(
-      orderId,
+      found.id,
       user,
       input.payment_reference,
       input.evidence_path ?? null,
@@ -407,16 +411,7 @@ export function createCustomerP2PRoutes(
   router.post('/orders/:order/confirm-release', async (c) => {
     const db = getDb(c);
     const user = c.get('customer')!;
-    const orderId = Number.parseInt(c.req.param('order'), 10);
-    if (!Number.isFinite(orderId) || orderId <= 0) {
-      return c.json({ message: 'Order not found.' }, 404);
-    }
-
-    const [order] = await db
-      .select()
-      .from(p2pOrders)
-      .where(eq(p2pOrders.id, orderId))
-      .limit(1);
+    const order = await findP2POrderByParam(db, c.req.param('order'));
 
     if (!order) {
       return c.json({ message: 'Order not found.' }, 404);
@@ -458,16 +453,7 @@ export function createCustomerP2PRoutes(
   router.post('/orders/:order/disputes', async (c) => {
     const db = getDb(c);
     const user = c.get('customer')!;
-    const orderId = Number.parseInt(c.req.param('order'), 10);
-    if (!Number.isFinite(orderId) || orderId <= 0) {
-      return c.json({ message: 'Order not found.' }, 404);
-    }
-
-    const [order] = await db
-      .select()
-      .from(p2pOrders)
-      .where(eq(p2pOrders.id, orderId))
-      .limit(1);
+    const order = await findP2POrderByParam(db, c.req.param('order'));
 
     if (!order) {
       return c.json({ message: 'Order not found.' }, 404);
@@ -492,23 +478,9 @@ export function createCustomerP2PRoutes(
   router.get('/orders/:order/messages', async (c) => {
     const db = getDb(c);
     const user = c.get('customer')!;
-    const orderId = Number.parseInt(c.req.param('order'), 10);
-    if (!Number.isFinite(orderId) || orderId <= 0) {
-      return c.json({ message: 'Order not found.' }, 404);
-    }
+    const order = await findP2POrderByParam(db, c.req.param('order'));
 
-    const [order] = await db
-      .select({ id: p2pOrders.id })
-      .from(p2pOrders)
-      .where(
-        and(
-          eq(p2pOrders.id, orderId),
-          or(eq(p2pOrders.makerId, user.id), eq(p2pOrders.takerId, user.id)),
-        ),
-      )
-      .limit(1);
-
-    if (!order) {
+    if (!order || (order.makerId !== user.id && order.takerId !== user.id)) {
       return c.json({ message: 'Order not found.' }, 404);
     }
 
@@ -533,23 +505,9 @@ export function createCustomerP2PRoutes(
   router.post('/orders/:order/messages', async (c) => {
     const db = getDb(c);
     const user = c.get('customer')!;
-    const orderId = Number.parseInt(c.req.param('order'), 10);
-    if (!Number.isFinite(orderId) || orderId <= 0) {
-      return c.json({ message: 'Order not found.' }, 404);
-    }
+    const order = await findP2POrderByParam(db, c.req.param('order'));
 
-    const [order] = await db
-      .select({ id: p2pOrders.id })
-      .from(p2pOrders)
-      .where(
-        and(
-          eq(p2pOrders.id, orderId),
-          or(eq(p2pOrders.makerId, user.id), eq(p2pOrders.takerId, user.id)),
-        ),
-      )
-      .limit(1);
-
-    if (!order) {
+    if (!order || (order.makerId !== user.id && order.takerId !== user.id)) {
       return c.json({ message: 'Order not found.' }, 404);
     }
 

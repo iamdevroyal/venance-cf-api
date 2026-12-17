@@ -42,6 +42,8 @@ export function createPublicEarnRoutes() {
     const resolver = await SettingsResolver.load(db, c.env);
     const config = new LendingConfigService(db, resolver, c.env).current();
     const earn = new EarnPoolService(db, resolver, c.env);
+    const loanSvc = new CollateralLoanService(db, resolver, c.env, c.env.VENANCE_CACHE);
+    const valuation = await loanSvc.getValuationSummary(config.stale_price_ttl_minutes);
 
     return c.json({
       earn_enabled: config.earn_enabled,
@@ -55,7 +57,10 @@ export function createPublicEarnRoutes() {
         origination_fee_bps: config.origination_fee_bps,
         liquidation_penalty_bps: config.liquidation_penalty_bps,
         cure_period_hours: config.cure_period_hours,
+        min_loan_ngn_kobo: config.min_loan_ngn_kobo,
+        max_loan_ngn_kobo: config.max_loan_ngn_kobo,
       },
+      valuation,
       pools: await earn.listPools(),
     });
   });
