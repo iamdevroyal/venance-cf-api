@@ -454,7 +454,7 @@ describe('Phase 6 Cloudflare Queues, DLQ & Cron Triggers', () => {
         },
         body: JSON.stringify({
           side: 'sell',
-          price_kobo_per_very: 20_000,
+          price_kobo_per_very: 500,
           total_quantity_wei: '500000000000000000000',
           min_order_wei: '1000000000000000000',
           max_order_wei: '500000000000000000000',
@@ -696,7 +696,7 @@ describe('Phase 6 Cloudflare Queues, DLQ & Cron Triggers', () => {
         },
         body: JSON.stringify({
           side: 'sell',
-          price_kobo_per_very: 20_000,
+          price_kobo_per_very: 500,
           total_quantity_wei: '100000000000000000000',
           min_order_wei: '1000000000000000000',
           max_order_wei: '100000000000000000000',

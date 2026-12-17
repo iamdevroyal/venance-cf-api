@@ -1,4 +1,5 @@
 import { and, eq, inArray, sql } from 'drizzle-orm';
+import type { KVNamespace } from '@cloudflare/workers-types';
 import type { SettingsResolver } from '../../catalog/settingsCatalog';
 import type { BlockchainGateway } from '../../clients/verychainRpc';
 import type { Database } from '../../db/client';
@@ -18,6 +19,7 @@ import { WeiAmount } from '../../lib/precision';
 import { throwFieldError } from '../../lib/validation';
 import type { CustomerUserRow } from '../../middleware/context';
 import { CUSTOMER_TOKENABLE_TYPE } from '../identity/constants';
+import { PriceOracleService } from '../market/priceOracleService';
 import { ZERO_ADDRESS } from '../wallets/walletService';
 import {
   canTransitionOrder,
@@ -69,6 +71,8 @@ export class P2PAdvertisementService {
     private readonly db: Database,
     private readonly resolver: SettingsResolver,
     private readonly gateway?: BlockchainGateway,
+    private readonly kv?: KVNamespace,
+    private readonly appEnv = 'local',
   ) {}
 
   public async create(
@@ -90,6 +94,31 @@ export class P2PAdvertisementService {
 
     if (priceKoboPerVery <= 0) {
       throwFieldError('price_kobo_per_very', 'Price must be positive.');
+    }
+
+    const oracle = new PriceOracleService(this.db, this.resolver, this.kv, undefined, this.appEnv);
+    const globalRef = await oracle.getGlobalReference(false);
+    if (
+      globalRef.band_mode === 'fixed_peg' &&
+      priceKoboPerVery !== globalRef.reference_kobo_per_very
+    ) {
+      throwFieldError(
+        'price_kobo_per_very',
+        `Fixed price peg is active (${globalRef.reference_kobo_per_very} kobo per VERY).`,
+      );
+    } else if (
+      globalRef.band_mode === 'collar' &&
+      globalRef.min_allowed_kobo !== null &&
+      globalRef.max_allowed_kobo !== null &&
+      (priceKoboPerVery < globalRef.min_allowed_kobo ||
+        priceKoboPerVery > globalRef.max_allowed_kobo)
+    ) {
+      const minNgn = (globalRef.min_allowed_kobo / 100).toFixed(2);
+      const maxNgn = (globalRef.max_allowed_kobo / 100).toFixed(2);
+      throwFieldError(
+        'price_kobo_per_very',
+        `Price must be within the global P2P price collar (₦${minNgn} – ₦${maxNgn} per VERY).`,
+      );
     }
     if (min.lt(platformMin)) {
       throwFieldError('min_order_wei', 'Minimum order is below platform minimum.');

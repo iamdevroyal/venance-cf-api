@@ -126,6 +126,63 @@ export const SETTINGS_CATALOG: SettingDefinition[] = [
     description: 'Optional network gas deduction applied to exception refunds when deduct_gas=true.',
   },
 
+  // --- P2P & Global Price Oracle ---
+  {
+    key: 'very_reference_usd_micros',
+    category: 'p2p',
+    label: 'Global VERY Ref Price (micro-USD)',
+    value_type: 'integer',
+    is_secret: false,
+    defaultValue: () => '3500',
+    description: 'Global USD anchor per VERY in micro-USD (3500 = $0.0035) used when VeryScan coin_price is unavailable.',
+  },
+  {
+    key: 'veryscan_price_sync_enabled',
+    category: 'p2p',
+    label: 'Auto-Sync VeryScan Price',
+    value_type: 'boolean',
+    is_secret: false,
+    defaultValue: () => 'true',
+    description: 'Poll VeryScan /api/v2/stats coin_price automatically so VERY/USD switches live post-TGE.',
+  },
+  {
+    key: 'p2p_price_band_mode',
+    category: 'p2p',
+    label: 'P2P Price Regulation Mode',
+    value_type: 'string',
+    is_secret: false,
+    options: ['collar', 'fixed_peg', 'off'],
+    defaultValue: () => 'collar',
+    description: 'collar = restrict P2P ads within +-collar_bps of global ref; fixed_peg = exact global ref only; off = unrestricted.',
+  },
+  {
+    key: 'p2p_price_collar_bps',
+    category: 'p2p',
+    label: 'P2P Price Collar Width (bps)',
+    value_type: 'integer',
+    is_secret: false,
+    defaultValue: () => '3500',
+    description: 'Permitted deviation band above and below global reference in basis points (3500 = +-35%).',
+  },
+  {
+    key: 'oracle_manual_usd_ngn_kobo',
+    category: 'p2p',
+    label: 'Manual USD/NGN Override (kobo)',
+    value_type: 'integer',
+    is_secret: false,
+    defaultValue: () => '0',
+    description: 'Optional fixed USD/NGN exchange rate in kobo (0 = use live open.er-api.com USD/NGN feed).',
+  },
+  {
+    key: 'oracle_last_usd_ngn_kobo',
+    category: 'p2p',
+    label: 'Cached FX USD/NGN (kobo)',
+    value_type: 'integer',
+    is_secret: false,
+    defaultValue: () => '136925',
+    description: 'Last synced USD/NGN rate in kobo from open.er-api.com (used as offline/rate-limit fallback).',
+  },
+
   // --- VeryChain & RPC ---
   {
     key: 'verychain_network_name',

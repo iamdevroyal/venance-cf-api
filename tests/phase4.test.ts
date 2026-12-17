@@ -347,7 +347,7 @@ describe('Phase 4 P2P Marketplace, Shared Escrow, Dual-Approval & Manual Settlem
     );
     expect(linkBuyer.status).toBe(201);
 
-    // Seller cannot list 9,000 VERY when linked wallet holds 8,000 VERY
+    // Seller cannot list 9,000 VERY when linked wallet holds 8,000 VERY (using valid price in collar)
     const overBalanceAdRes = await app.request(
       'https://api.venance.cc/api/v1/p2p/ads',
       {
@@ -358,7 +358,7 @@ describe('Phase 4 P2P Marketplace, Shared Escrow, Dual-Approval & Manual Settlem
         },
         body: JSON.stringify({
           side: 'sell',
-          price_kobo_per_very: 15000,
+          price_kobo_per_very: 500,
           total_quantity_wei: '9000000000000000000000',
           min_order_wei: '1000000000000000000',
           max_order_wei: '9000000000000000000000',
@@ -369,8 +369,8 @@ describe('Phase 4 P2P Marketplace, Shared Escrow, Dual-Approval & Manual Settlem
     );
     expect(overBalanceAdRes.status).toBe(422);
 
-    // Create high-value Sell Ad (6,000 VERY > default 5,000 VERY dual-approval threshold)
-    const adRes = await app.request(
+    // Price far outside global USD-anchored collar (~479 kobo +-35% => 311..646 kobo) MUST be rejected with 422
+    const outOfCollarAdRes = await app.request(
       'https://api.venance.cc/api/v1/p2p/ads',
       {
         method: 'POST',
@@ -381,6 +381,28 @@ describe('Phase 4 P2P Marketplace, Shared Escrow, Dual-Approval & Manual Settlem
         body: JSON.stringify({
           side: 'sell',
           price_kobo_per_very: 15000,
+          total_quantity_wei: '100000000000000000000',
+          min_order_wei: '1000000000000000000',
+          max_order_wei: '100000000000000000000',
+          payout_account_id: payoutBody.payout_account.id,
+        }),
+      },
+      testEnv,
+    );
+    expect(outOfCollarAdRes.status).toBe(422);
+
+    // Create high-value Sell Ad (6,000 VERY > default 5,000 VERY dual-approval threshold) inside global collar
+    const adRes = await app.request(
+      'https://api.venance.cc/api/v1/p2p/ads',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${seller.token}`,
+        },
+        body: JSON.stringify({
+          side: 'sell',
+          price_kobo_per_very: 500,
           total_quantity_wei: '6000000000000000000000',
           min_order_wei: '1000000000000000000',
           max_order_wei: '6000000000000000000000',

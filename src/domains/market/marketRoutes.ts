@@ -11,7 +11,7 @@ export function createPublicMarketRoutes() {
     const db = getDb(c);
     const windowParam = c.req.query('window') === '7d' ? '7d' : '24h';
     const resolver = await SettingsResolver.load(db, c.env);
-    const market = new MarketDataService(db, resolver, c.env.VENANCE_CACHE);
+    const market = new MarketDataService(db, resolver, c.env.VENANCE_CACHE, c.env.APP_ENV);
     return c.json(await market.getCachedIndicators(windowParam));
   });
 
@@ -20,7 +20,7 @@ export function createPublicMarketRoutes() {
     const windowParam = c.req.query('window') === '7d' ? '7d' : '24h';
     const limit = Number.parseInt(c.req.query('limit') ?? '48', 10);
     const resolver = await SettingsResolver.load(db, c.env);
-    const market = new MarketDataService(db, resolver, c.env.VENANCE_CACHE);
+    const market = new MarketDataService(db, resolver, c.env.VENANCE_CACHE, c.env.APP_ENV);
 
     return c.json({
       window: windowParam,

@@ -396,7 +396,12 @@ export async function accrueDailyEarnYieldJob(ctx: JobRuntimeContext) {
 }
 
 export async function refreshMarketDataJob(ctx: JobRuntimeContext) {
-  const market = new MarketDataService(ctx.db, ctx.resolver, ctx.env.VENANCE_CACHE);
+  const market = new MarketDataService(
+    ctx.db,
+    ctx.resolver,
+    ctx.env.VENANCE_CACHE,
+    ctx.env.APP_ENV,
+  );
   await market.invalidateAndRefresh();
   return { refreshed: true };
 }

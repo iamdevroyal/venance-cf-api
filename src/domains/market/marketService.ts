@@ -14,6 +14,7 @@ import {
 import type { StaffUserRow } from '../../middleware/context';
 import { recordAdminAudit } from '../admin/auditService';
 import { STAFF_TOKENABLE_TYPE } from '../identity/constants';
+import { PriceOracleService } from './priceOracleService';
 
 export type MarketTradeRow = typeof marketTrades.$inferSelect;
 export type MarketSnapshotRow = typeof marketPriceSnapshots.$inferSelect;
@@ -81,16 +82,22 @@ export class MarketDataService {
     private readonly db: Database,
     private readonly resolver: SettingsResolver,
     private readonly kv?: KVNamespace,
+    private readonly appEnv = 'local',
   ) {}
 
   public async getCachedIndicators(windowParam = '24h') {
     const windowLabel = windowParam === '7d' ? '7d' : '24h';
     const cacheKey = `market:indicators:${windowLabel}`;
+    const oracle = new PriceOracleService(this.db, this.resolver, this.kv, undefined, this.appEnv);
+    const globalRef = await oracle.getGlobalReference(true);
 
     if (this.kv) {
       const cached = await this.kv.get(cacheKey, 'json').catch(() => null);
       if (cached && typeof cached === 'object') {
-        return cached as ReturnType<typeof formatMarketSnapshot>;
+        return {
+          ...(cached as ReturnType<typeof formatMarketSnapshot>),
+          global_reference: globalRef,
+        };
       }
     }
 
@@ -113,10 +120,15 @@ export class MarketDataService {
         .catch(() => undefined);
     }
 
-    return formatted;
+    return {
+      ...formatted,
+      global_reference: globalRef,
+    };
   }
 
   public async invalidateAndRefresh(): Promise<void> {
+    const oracle = new PriceOracleService(this.db, this.resolver, this.kv, undefined, this.appEnv);
+    await oracle.refreshOracleFeeds().catch(() => undefined);
     const [snap24, snap7d] = await Promise.all([
       this.calculateSnapshot('24h'),
       this.calculateSnapshot('7d'),
@@ -427,22 +439,38 @@ export class MarketDataService {
   private async excludeOutliers<
     T extends { trade: MarketTradeRow | null; price: number },
   >(observations: T[]): Promise<T[]> {
-    if (observations.length < 5) {
-      return observations;
-    }
-
-    const sortedPrices = observations.map((o) => o.price).sort((a, b) => a - b);
-    const median = computeMedian(sortedPrices);
-    if (median <= 0) {
+    if (observations.length === 0) {
       return observations;
     }
 
     const maxDevBps = Math.max(1, this.resolver.int('swaps_max_deviation_bps', 500));
+    let baselineMedian = 0;
+    let effectiveBandBps = maxDevBps;
+
+    if (observations.length >= 5) {
+      const sortedPrices = observations.map((o) => o.price).sort((a, b) => a - b);
+      baselineMedian = computeMedian(sortedPrices);
+    } else {
+      const oracle = new PriceOracleService(this.db, this.resolver, this.kv, undefined, this.appEnv);
+      const ref = await oracle.getGlobalReference(false);
+      if (ref.band_mode === 'off') {
+        return observations;
+      }
+      baselineMedian = ref.reference_kobo_per_very;
+      effectiveBandBps = Math.max(maxDevBps, ref.collar_bps);
+    }
+
+    if (baselineMedian <= 0) {
+      return observations;
+    }
+
     const kept: T[] = [];
 
     for (const obs of observations) {
-      const devBps = Math.round((Math.abs(obs.price - median) / median) * 10_000);
-      if (devBps <= maxDevBps) {
+      const devBps = Math.round(
+        (Math.abs(obs.price - baselineMedian) / baselineMedian) * 10_000,
+      );
+      if (devBps <= effectiveBandBps) {
         kept.push(obs);
         continue;
       }
@@ -469,9 +497,9 @@ export class MarketDataService {
             details: {
               market_trade_id: obs.trade.id,
               price_kobo_per_very: obs.price,
-              rolling_median_kobo: median,
+              rolling_median_kobo: baselineMedian,
               deviation_bps: devBps,
-              max_deviation_bps: maxDevBps,
+              max_deviation_bps: effectiveBandBps,
             },
             createdAt: now,
             updatedAt: now,

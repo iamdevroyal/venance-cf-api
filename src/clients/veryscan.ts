@@ -20,6 +20,10 @@ export class VeryScanClient {
     return this.get(`/api/v2/addresses/${address.toLowerCase()}`);
   }
 
+  public async getNetworkStats(): Promise<Record<string, unknown> | null> {
+    return this.get('/api/v2/stats');
+  }
+
   public async getAddressTransactions(
     address: string,
     cursor?: Record<string, string>,

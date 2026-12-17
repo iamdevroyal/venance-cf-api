@@ -30,6 +30,7 @@ import { recordAdminAudit } from '../admin/auditService';
 import { CUSTOMER_TOKENABLE_TYPE, STAFF_TOKENABLE_TYPE } from '../identity/constants';
 import { type LedgerPostingLine, LedgerService } from '../ledger/ledgerService';
 import { MarketDataService } from '../market/marketService';
+import { PriceOracleService } from '../market/priceOracleService';
 
 const WEI_PER_VERY = 10n ** 18n;
 
@@ -1432,12 +1433,12 @@ export class CollateralLoanService {
     private readonly db: Database,
     private readonly resolver: SettingsResolver,
     private readonly env: WorkerEnv,
-    kv?: KVNamespace,
+    private readonly kv?: KVNamespace,
     gateway?: BlockchainGateway,
   ) {
     this.config = new LendingConfigService(db, resolver, env);
     this.gateway = gateway ?? new VeryChainRpcClient(resolver);
-    this.marketData = new MarketDataService(db, resolver, kv);
+    this.marketData = new MarketDataService(db, resolver, kv, env.APP_ENV);
     this.ledger = new LedgerService(db);
     this.paymentGateway = new PaystackPaymentGateway(resolver, env);
   }
@@ -3060,7 +3061,7 @@ export class CollateralLoanService {
 
   public async getValuationSummary(stalePriceTtlMinutes?: number): Promise<{
     rate_kobo_per_very: number | null;
-    source: 'market_24h' | 'admin_fallback' | 'unavailable';
+    source: 'market_24h' | 'admin_fallback' | 'global_oracle' | 'unavailable';
     trade_count: number;
     calculated_at: string | null;
   }> {
@@ -3087,6 +3088,23 @@ export class CollateralLoanService {
       return {
         rate_kobo_per_very: fallbackRate,
         source: 'admin_fallback',
+        trade_count: tradeCount,
+        calculated_at: calculatedAtIso,
+      };
+    }
+
+    const oracle = new PriceOracleService(
+      this.db,
+      this.resolver,
+      this.kv,
+      undefined,
+      this.env.APP_ENV,
+    );
+    const globalRef = await oracle.getGlobalReference(false);
+    if (globalRef.reference_kobo_per_very > 0) {
+      return {
+        rate_kobo_per_very: globalRef.reference_kobo_per_very,
+        source: 'global_oracle',
         trade_count: tradeCount,
         calculated_at: calculatedAtIso,
       };

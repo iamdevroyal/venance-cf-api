@@ -504,7 +504,7 @@ describe('Phase 5 Market Data, Instant Swaps, VERY Store & Segregated Earn/Lendi
           side: 'sell',
           assetCode: 'VERY',
           fiatCurrency: 'NGN',
-          priceKoboPerVery: 25_000,
+          priceKoboPerVery: 480,
           totalQuantityWei: (500n * 10n ** 18n).toString(),
           availableQuantityWei: (250n * 10n ** 18n).toString(),
           minOrderWei: (10n * 10n ** 18n).toString(),
@@ -518,13 +518,13 @@ describe('Phase 5 Market Data, Instant Swaps, VERY Store & Segregated Earn/Lendi
         .returning({ id: p2pAdvertisements.id });
       cleanupAdIds.push(adRow!.id);
 
-      const prices = [25_000, 25_500, 99_900];
+      const prices = [480, 500, 99_900];
       const vols = [
         (100n * 10n ** 18n).toString(),
         (100n * 10n ** 18n).toString(),
         (50n * 10n ** 18n).toString(),
       ];
-      const fiats = [2_500_000, 2_550_000, 4_995_000];
+      const fiats = [48_000, 50_000, 4_995_000];
       const tradeIds: number[] = [];
 
       for (let i = 0; i < 3; i++) {
@@ -605,10 +605,23 @@ describe('Phase 5 Market Data, Instant Swaps, VERY Store & Segregated Earn/Lendi
       latest_price_kobo: number;
       vwap_price_kobo: number;
       trade_count: number;
+      global_reference?: {
+        very_usd_micros: number;
+        usd_ngn_kobo: number;
+        reference_kobo_per_very: number;
+        band_mode: string;
+        collar_bps: number;
+        min_allowed_kobo: number | null;
+        max_allowed_kobo: number | null;
+      };
     };
     expect(indBody.trade_count).toBeGreaterThanOrEqual(2);
     expect(indBody.vwap_price_kobo).toBeGreaterThan(0);
     expect(indBody.vwap_price_kobo).toBeLessThan(40_000);
+    expect(indBody.global_reference).toBeDefined();
+    expect(indBody.global_reference!.very_usd_micros).toBe(3500);
+    expect(indBody.global_reference!.reference_kobo_per_very).toBeGreaterThan(0);
+    expect(indBody.global_reference!.band_mode).toBe('collar');
 
     const histRes = await app.request(
       'https://api.venance.cc/api/v1/market/history?window=24h&limit=10',

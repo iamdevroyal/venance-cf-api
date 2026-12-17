@@ -215,7 +215,13 @@ export function createCustomerP2PRoutes(
     );
 
     const gateway = gatewayFactory ? gatewayFactory(resolver) : new VeryChainRpcClient(resolver);
-    const service = new P2PAdvertisementService(db, resolver, gateway);
+    const service = new P2PAdvertisementService(
+      db,
+      resolver,
+      gateway,
+      c.env.VENANCE_CACHE,
+      c.env.APP_ENV,
+    );
     const ad = await service.create(
       user,
       input.side,
