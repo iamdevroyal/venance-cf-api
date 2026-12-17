@@ -24,13 +24,13 @@ CORS_ALLOWED_ORIGINS = "https://venance.cc,https://app.venance.cc,https://admin.
 # wrangler hyperdrive create venance-pg --connection-string="<NEON_SSL_URL>" --caching-disabled=true
 [[hyperdrive]]
 binding = "HYPERDRIVE"
-id = "REPLACE_WITH_HYPERDRIVE_ID"
+id = "e3e0bc42c4724bdfac95a78cf6e75e3e"
 localConnectionString = "postgres://postgres@127.0.0.1:5432/venance_api"
 
 # wrangler kv namespace create VENANCE_CACHE
 [[kv_namespaces]]
 binding = "VENANCE_CACHE"
-id = "REPLACE_WITH_KV_NAMESPACE_ID"
+id = "6f66b8b2714a4b928be95225ee3dad2b"
 
 # wrangler queues create venance-jobs && wrangler queues create venance-dlq
 [[queues.producers]]
