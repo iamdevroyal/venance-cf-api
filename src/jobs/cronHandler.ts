@@ -61,7 +61,19 @@ export async function handleCronTick(
       const ctx = await createJobRuntimeContext(handle.db, env, factories);
       const results: Record<string, unknown> = {};
 
-      if (normalizedCron === '* * * * *') {
+      if (normalizedCron === '*/30 * * * *') {
+        results.verify_confirming = await verifyConfirmingDepositsJob(ctx);
+        try {
+          results.scan_deposits = await scanEscrowDepositsJob(ctx);
+        } catch (err) {
+          results.scan_deposits_error = err instanceof Error ? err.message : String(err);
+        }
+        results.expire_orders = await expireStaleOrdersJob(ctx);
+        results.expire_quotes = await expireSwapQuotesJob(ctx);
+        results.reconcile_store = await reconcileStoreOrdersJob(ctx);
+        results.collateral_health = await monitorCollateralHealthJob(ctx);
+        results.market_refresh = await refreshMarketDataJob(ctx);
+      } else if (normalizedCron === '* * * * *') {
         results.verify_confirming = await verifyConfirmingDepositsJob(ctx);
         try {
           results.scan_deposits = await scanEscrowDepositsJob(ctx);

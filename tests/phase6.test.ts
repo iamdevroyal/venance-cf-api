@@ -768,9 +768,9 @@ describe('Phase 6 Cloudflare Queues, DLQ & Cron Triggers', () => {
       passThroughOnException: () => undefined,
     } as unknown as ExecutionContext;
 
-    // Overlap lock check: if lock is held, * * * * * skips safely
-    store.set('cron:lock:* * * * *', '1');
-    await worker.scheduled({ cron: '* * * * *', scheduledTime: Date.now(), noRetry: () => {} } as ScheduledController, env, ctx);
+    // Overlap lock check: if lock is held, */30 * * * * skips safely
+    store.set('cron:lock:*/30 * * * *', '1');
+    await worker.scheduled({ cron: '*/30 * * * *', scheduledTime: Date.now(), noRetry: () => {} } as ScheduledController, env, ctx);
     await Promise.all(waitPromises.splice(0));
 
     // Order should still be awaiting_very_deposit because overlap lock skipped it
@@ -786,10 +786,9 @@ describe('Phase 6 Cloudflare Queues, DLQ & Cron Triggers', () => {
       await checkHandle1.close();
     }
 
-    // Release overlap lock & run all 3 scheduled crons
-    store.delete('cron:lock:* * * * *');
-    await worker.scheduled({ cron: '* * * * *', scheduledTime: Date.now(), noRetry: () => {} } as ScheduledController, env, ctx);
-    await worker.scheduled({ cron: '*/5 * * * *', scheduledTime: Date.now(), noRetry: () => {} } as ScheduledController, env, ctx);
+    // Release overlap lock & run both free-tier scheduled crons (*/30 * * * * and 0 1 * * *)
+    store.delete('cron:lock:*/30 * * * *');
+    await worker.scheduled({ cron: '*/30 * * * *', scheduledTime: Date.now(), noRetry: () => {} } as ScheduledController, env, ctx);
     await worker.scheduled({ cron: '0 1 * * *', scheduledTime: Date.now(), noRetry: () => {} } as ScheduledController, env, ctx);
     await Promise.all(waitPromises);
 
@@ -821,7 +820,7 @@ describe('Phase 6 Cloudflare Queues, DLQ & Cron Triggers', () => {
       }
 
       // KV lock must have been released after completion
-      expect(store.has('cron:lock:* * * * *')).toBe(false);
+      expect(store.has('cron:lock:*/30 * * * *')).toBe(false);
       // Market refresh cron populates 24h KV cache
       expect(store.has('market:indicators:24h')).toBe(true);
     } finally {

@@ -51,9 +51,10 @@ max_batch_timeout = 5
 max_retries = 1
 
 [triggers]
+# Free-tier schedule: allows Neon Postgres Free compute (5m idle sleep) while
+# on-demand 30s deposit checks still fire immediately via Cloudflare Queues.
 crons = [
-  "* * * * *",
-  "*/5 * * * *",
+  "*/30 * * * *",
   "0 1 * * *"
 ]
 

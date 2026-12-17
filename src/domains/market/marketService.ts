@@ -117,12 +117,6 @@ export class MarketDataService {
   }
 
   public async invalidateAndRefresh(): Promise<void> {
-    if (this.kv) {
-      await Promise.all([
-        this.kv.delete('market:indicators:24h').catch(() => undefined),
-        this.kv.delete('market:indicators:7d').catch(() => undefined),
-      ]);
-    }
     const [snap24, snap7d] = await Promise.all([
       this.calculateSnapshot('24h'),
       this.calculateSnapshot('7d'),
@@ -131,12 +125,12 @@ export class MarketDataService {
       await Promise.all([
         this.kv
           .put('market:indicators:24h', JSON.stringify(formatMarketSnapshot(snap24)), {
-            expirationTtl: 60,
+            expirationTtl: 300,
           })
           .catch(() => undefined),
         this.kv
           .put('market:indicators:7d', JSON.stringify(formatMarketSnapshot(snap7d)), {
-            expirationTtl: 60,
+            expirationTtl: 300,
           })
           .catch(() => undefined),
       ]);

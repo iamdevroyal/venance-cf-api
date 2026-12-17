@@ -109,9 +109,14 @@ export function createApp(options: CreateAppOptions = {}) {
 
     try {
       if (c.env.VENANCE_CACHE) {
-        const probeKey = `health:probe:${c.get('requestId')}`;
-        await c.env.VENANCE_CACHE.put(probeKey, 'ok', { expirationTtl: 60 });
-        cacheOk = (await c.env.VENANCE_CACHE.get(probeKey)) === 'ok';
+        const sentinelKey = 'health:sentinel';
+        const existing = await c.env.VENANCE_CACHE.get(sentinelKey);
+        if (existing === 'ok') {
+          cacheOk = true;
+        } else {
+          await c.env.VENANCE_CACHE.put(sentinelKey, 'ok', { expirationTtl: 86_400 });
+          cacheOk = (await c.env.VENANCE_CACHE.get(sentinelKey)) === 'ok';
+        }
       } else {
         cacheOk = (c.env.APP_ENV ?? 'local') !== 'production' ? dbOk : false;
       }

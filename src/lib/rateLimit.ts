@@ -89,7 +89,11 @@ export function rateLimitMiddleware(
       c.req.header('X-Forwarded-For')?.split(',')[0]?.trim() ??
       '127.0.0.1';
 
-    const limiter = new SlidingRateLimiter(c.env.VENANCE_CACHE);
+    // Keep distributed KV writes strictly for auth, OTP, webhooks, and financial writes
+    // so authenticated admin dashboard reads stay well within Cloudflare KV's 1k/day Free limit.
+    const limiter = new SlidingRateLimiter(
+      bucket === 'admin-api' ? undefined : c.env.VENANCE_CACHE,
+    );
     const key = `rl:${bucket}:${ip}`;
     const status = await limiter.check(key, maxRequests, windowSeconds);
 
